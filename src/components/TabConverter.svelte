@@ -183,7 +183,9 @@
   let query = $state('');
   /** Chosen candidate per result entry, keyed by entry index. Reset whenever the input changes. */
   let choice = $state<Record<number, number>>({});
-  let arpeggio = $state(false);
+  /** Chord stack on: the results sound together. Off: they sound one after another (arpeggio). */
+  let quickStack = $state(true);
+  const arpeggio = $derived(!quickStack);
 
   const quickParse = $derived(parseQuickNotation(query, tuning, capo, octaveShift));
 
@@ -496,8 +498,8 @@
       <div class="actions">
         <button type="button" class="btn" disabled={resolved.length === 0} onclick={playResolved}>▶ Play</button>
         <label class="toggle">
-          <input type="checkbox" bind:checked={arpeggio} />
-          Arpeggio
+          <input type="checkbox" bind:checked={quickStack} />
+          Chord stack
         </label>
         <button
           type="button"
