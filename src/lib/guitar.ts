@@ -1,9 +1,10 @@
 // Keyline — guitar tab to piano conversion: tunings, shorthand notation, ASCII tab parsing (SPEC-v2 B.1).
 // Pure module: no DOM or Svelte imports.
 
-import { CONTENT_X, DEFAULT_NOTE_WIDTH, MIN_NOTE_WIDTH } from './layout';
+import { STRETCH_CLEAR_THRESHOLD, CONTENT_X, DEFAULT_NOTE_WIDTH, MIN_NOTE_WIDTH, type TextMeasurer } from './layout';
 import { clamp, clampMidi, midiLabel, pitchClassFromMidi } from './music';
 import { applyAutoHands } from './ergonomics';
+import { detectChord } from './chords';
 import type { AccidentalPref, Hand, NoteSpan } from './types';
 
 // ---- Tunings (B.1.1, B.1.2) -------------------------------------------------
@@ -204,6 +205,16 @@ export interface TabParseOptions {
   noteWidth: number;
   handMode: 'auto' | 'RH' | 'LH';
   accidental: AccidentalPref;
+  /**
+   * true (default): notes in one tab column sound together as a chord stack.
+   * false: they are spread across their column and sound one after another, low string first.
+   */
+  chordStack?: boolean;
+  /**
+   * Lyric lines under the tab. Line k is aligned to tab block k, character by character: a word's
+   * first letter sits at the tab column it is written over.
+   */
+  lyrics?: string;
 }
 
 export interface ParsedTabNote {
@@ -218,10 +229,26 @@ export interface ParsedTabNote {
   col: number;
 }
 
+/** A column that holds two or more notes, with the chord name detected from them. */
+export interface TabChord {
+  /** Left edge of the column in sheet px (includes CONTENT_X). */
+  x: number;
+  /** Detected name, or null when the notes do not match a known chord. */
+  name: string | null;
+}
+
+/** A lyric word and the sheet x of its first letter (includes CONTENT_X). */
+export interface LyricWord {
+  text: string;
+  x: number;
+}
+
 export interface TabParseResult {
   notes: ParsedTabNote[];
   blockCount: number;
   warning: string | null;
+  chords: TabChord[];
+  lyricWords: LyricWord[];
 }
 
 export const DEFAULT_TAB_OPTIONS: TabParseOptions = {
@@ -232,6 +259,8 @@ export const DEFAULT_TAB_OPTIONS: TabParseOptions = {
   noteWidth: DEFAULT_NOTE_WIDTH,
   handMode: 'auto',
   accidental: 'sharp',
+  chordStack: true,
+  lyrics: '',
 };
 
 const TAB_BLOCK_LINES = 6;
@@ -343,47 +372,97 @@ export function assignAutoHands(notes: ParsedTabNote[]): void {
 /**
  * Parses 6-line ASCII tab blocks. Line 0 is string 1 (highest) and line 5 is string 6 (lowest).
  * Blocks are placed side by side with a 3-column gap, and x positions are pixel-scaled from the
- * leftmost column.
+ * leftmost column. Also detects the chord of every column with two or more notes, and places the
+ * lyric words under their columns.
  */
 export function parseAsciiTab(text: string, options: TabParseOptions): TabParseResult {
   const capo = Math.round(clamp(options.capo, 0, MAX_CAPO));
   const octaveShift = Math.round(clamp(options.octaveShift, -1, 1));
   const pxPerCol = clamp(options.pxPerCol, MIN_PX_PER_COL, MAX_PX_PER_COL);
   const noteWidth = Math.max(MIN_NOTE_WIDTH, options.noteWidth);
+  const chordStack = options.chordStack ?? true;
+  const lyricLines = (options.lyrics ?? '').split(/\r?\n/);
 
   const { blocks, leftoverLines } = findTabBlocks(text.split(/\r?\n/));
 
   const cells: TabCell[] = [];
+  const blockLayouts: Array<{ offset: number; prefix: number }> = [];
   let offset = 0;
   for (const block of blocks) {
     const stripped = block.map(stripTabLabel);
     for (let i = 0; i < TAB_BLOCK_LINES; i++) {
       scanTabLine(stripped[i], i + 1, offset, cells);
     }
+    // Characters before the bar: a lyric line aligned to the raw tab starts this many columns earlier.
+    blockLayouts.push({ offset, prefix: block[0].length - stripped[0].length });
     const blockWidth = stripped.reduce((max, s) => Math.max(max, s.length), 0);
     offset += blockWidth + TAB_BLOCK_GAP_COLS;
   }
 
+  // Lyric words use the same column numbers, so they count toward the leftmost column too.
+  const lyricHits: Array<{ text: string; col: number }> = [];
+  blocks.forEach((_, b) => {
+    const line = lyricLines[b];
+    if (line === undefined) return;
+    const { offset: blockOffset, prefix } = blockLayouts[b];
+    const word = /\S+/g;
+    let match: RegExpExecArray | null;
+    while ((match = word.exec(line)) !== null) {
+      lyricHits.push({ text: match[0], col: blockOffset + Math.max(0, match.index - prefix) });
+    }
+  });
+
   let minCol = Number.POSITIVE_INFINITY;
   for (const cell of cells) minCol = Math.min(minCol, cell.col);
-  if (cells.length === 0) minCol = 0;
+  for (const hit of lyricHits) minCol = Math.min(minCol, hit.col);
+  if (!Number.isFinite(minCol)) minCol = 0;
 
-  const notes: ParsedTabNote[] = cells
-    .map((cell) => {
-      const midi = fretToMidi(options.tuning, cell.stringNumber, cell.fret, capo, octaveShift);
-      return {
-        midi,
-        x: CONTENT_X + (cell.col - minCol) * pxPerCol,
-        width: noteWidth,
-        hand: options.handMode === 'auto' ? handForMidi(midi) : options.handMode,
-        accidental: options.accidental,
-        stringNumber: cell.stringNumber,
-        fret: cell.fret,
-        col: cell.col,
-      };
-    })
-    .sort((a, b) => a.x - b.x || a.midi - b.midi);
+  const xOfCol = (col: number): number => CONTENT_X + (col - minCol) * pxPerCol;
+
+  const notes: ParsedTabNote[] = cells.map((cell) => {
+    const midi = fretToMidi(options.tuning, cell.stringNumber, cell.fret, capo, octaveShift);
+    return {
+      midi,
+      x: xOfCol(cell.col),
+      width: noteWidth,
+      hand: options.handMode === 'auto' ? handForMidi(midi) : options.handMode,
+      accidental: options.accidental,
+      stringNumber: cell.stringNumber,
+      fret: cell.fret,
+      col: cell.col,
+    };
+  });
+
+  const byColumn = new Map<number, ParsedTabNote[]>();
+  for (const note of notes) {
+    const group = byColumn.get(note.col);
+    if (group) group.push(note);
+    else byColumn.set(note.col, [note]);
+  }
+
+  // Without chord stacking, the notes of one column are spread across it, low string first.
+  if (!chordStack) {
+    for (const group of byColumn.values()) {
+      if (group.length < 2) continue;
+      group.sort((a, b) => b.stringNumber - a.stringNumber);
+      const step = pxPerCol / group.length;
+      group.forEach((note, i) => {
+        note.x = xOfCol(note.col) + i * step;
+      });
+    }
+  }
+
+  notes.sort((a, b) => a.x - b.x || a.midi - b.midi);
   if (options.handMode === 'auto') assignAutoHands(notes);
+
+  const chords: TabChord[] = [];
+  for (const [col, group] of byColumn) {
+    if (group.length < 2) continue;
+    chords.push({ x: xOfCol(col), name: detectChord(group.map((n) => n.midi), options.accidental) });
+  }
+  chords.sort((a, b) => a.x - b.x);
+
+  const lyricWords: LyricWord[] = lyricHits.map((hit) => ({ text: hit.text, x: xOfCol(hit.col) }));
 
   let warning: string | null = null;
   if (blocks.length === 0) {
@@ -392,5 +471,55 @@ export function parseAsciiTab(text: string, options: TabParseOptions): TabParseR
     warning = `${leftoverLines} tab line(s) did not form a complete 6-line block and were ignored.`;
   }
 
-  return { notes, blockCount: blocks.length, warning };
+  return { notes, blockCount: blocks.length, warning, chords, lyricWords };
+}
+
+// ---- Lyric alignment ----------------------------------------------------------
+
+export interface LyricAlignment {
+  /** The lyric as one line: the words separated by single spaces. */
+  text: string;
+  /** Gap in px after each character index, in the format SheetLine.stretches uses. */
+  stretches: Record<number, number>;
+  /** Words that could not reach their column, because the text before them is already wider. */
+  misaligned: number;
+}
+
+/**
+ * Turns words with target x positions into one lyric line plus stretches (SPEC-v3 §4). Each word
+ * starts where its column is: a gap before it is filled by a stretch after the preceding space, so
+ * the lyric stretches across empty columns the way Ctrl+Resize does. Notes do not move.
+ */
+export function alignLyricWords(words: readonly LyricWord[], measure: TextMeasurer): LyricAlignment {
+  let text = '';
+  const starts: Array<{ index: number; x: number }> = [];
+  words.forEach((word, k) => {
+    if (k > 0) text += ' ';
+    starts.push({ index: text.length, x: word.x });
+    text += word.text;
+  });
+
+  const stretches: Record<number, number> = {};
+  let misaligned = 0;
+  let next = 0;
+  let x = CONTENT_X;
+  for (let i = 0; i < text.length; i++) {
+    const start = starts[next];
+    if (start && start.index === i) {
+      next++;
+      if (start.x < x - STRETCH_CLEAR_THRESHOLD) {
+        misaligned++;
+      } else if (start.x - x > STRETCH_CLEAR_THRESHOLD) {
+        if (i > 0) {
+          const gap = start.x - x;
+          stretches[i - 1] = (stretches[i - 1] ?? 0) + gap;
+          x = start.x;
+        } else {
+          misaligned++;
+        }
+      }
+    }
+    x += measure(text.charAt(i)) + (stretches[i] ?? 0);
+  }
+  return { text, stretches, misaligned };
 }

@@ -461,7 +461,12 @@ class SongStore {
    * Inserts converted tab notes (SPEC-v2 B.2). 'append' adds them after the notes of the active
    * line. 'newLine' creates a new lyric line for them. Each is one undo step.
    */
-  insertNotes(specs: Array<Omit<NoteSpan, 'id'>>, mode: 'append' | 'newLine', labelText?: string): void {
+  insertNotes(
+    specs: Array<Omit<NoteSpan, 'id'>>,
+    mode: 'append' | 'newLine',
+    labelText?: string,
+    lyric?: { text: string; stretches: Record<number, number> },
+  ): void {
     if (specs.length === 0) return;
     const minX = specs.reduce((min, s) => Math.min(min, s.x), Number.POSITIVE_INFINITY);
 
@@ -490,8 +495,8 @@ class SongStore {
 
     const line: SheetLine = {
       id: newId('line-'),
-      text: labelText ?? 'Guitar tab',
-      stretches: {},
+      text: lyric?.text ?? labelText ?? 'Guitar tab',
+      stretches: lyric ? { ...lyric.stretches } : {},
       notes: specs.map((s) => ({
         id: newId('n-'),
         midi: clampMidi(s.midi),

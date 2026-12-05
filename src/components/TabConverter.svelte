@@ -1,11 +1,18 @@
 <script lang="ts">
   import { store } from '../lib/store.svelte';
-  import { DEFAULT_NOTE_WIDTH } from '../lib/layout';
+  import {
+    CONTENT_X,
+    DEFAULT_NOTE_WIDTH,
+    buildCharLayout,
+    createLyricMeasurer,
+    type TextMeasurer,
+  } from '../lib/layout';
   import { clamp, isBlackKey, midiLabel } from '../lib/music';
   import {
     GUITAR_TUNINGS,
     MAX_FRET,
     MIN_FRET,
+    alignLyricWords,
     fretToMidi,
     handForMidi,
     inlayKind,
@@ -243,6 +250,9 @@
 
   let tabText = $state(SAMPLE_TAB);
   let pxPerCol = $state(16);
+  /** Stacked notes sound as one chord per column; off spreads them across the column. */
+  let chordStack = $state(true);
+  let lyricsText = $state('');
 
   const tabParse = $derived(
     parseAsciiTab(tabText, {
@@ -253,8 +263,31 @@
       noteWidth: DEFAULT_NOTE_WIDTH,
       handMode,
       accidental: store.activeAccidental,
+      chordStack,
+      lyrics: lyricsText,
     }),
   );
+
+  /** Canvas measurer with the sheet's lyric font, so the stretches match what the sheet draws. */
+  function createMeasurer(): TextMeasurer {
+    const ctx = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+    return ctx ? createLyricMeasurer(ctx) : (ch: string) => ch.length * 8;
+  }
+  const measure = createMeasurer();
+
+  /** The lyric line with stretches that starts each word at its column (SPEC-v3 §4). */
+  const lyricAlignment = $derived(alignLyricWords(tabParse.lyricWords, measure));
+  /** The lyric as the sheet lays it out, character by character. */
+  const lyricChars = $derived(
+    buildCharLayout({ text: lyricAlignment.text, stretches: lyricAlignment.stretches }, measure),
+  );
+  /** Width of the aligned preview: the right-most chord name or lyric character. */
+  const previewWidth = $derived.by(() => {
+    let right = 0;
+    for (const chord of tabParse.chords) right = Math.max(right, chord.x + 24);
+    for (const c of lyricChars) right = Math.max(right, c.x + c.width);
+    return Math.max(0, right - CONTENT_X) + 40;
+  });
 
   const tabSummary = $derived(
     `${tabParse.notes.length} notes · ${tabParse.blockCount} block${tabParse.blockCount === 1 ? '' : 's'} detected`,
@@ -522,11 +555,48 @@
           <input type="range" min={PX_MIN} max={PX_MAX} step="1" bind:value={pxPerCol} aria-labelledby="px-label" />
           <span class="mono value">{pxPerCol}</span>
         </div>
+        <label class="toggle">
+          <input type="checkbox" bind:checked={chordStack} />
+          Chord stack
+        </label>
         <span class="pill mono">{tabSummary}</span>
       </div>
 
       {#if tabParse.warning}
         <p class="notice" role="alert">{tabParse.warning}</p>
+      {/if}
+
+      <label class="toolbar-label" for="tab-lyrics">Lyrics under the tab (optional: one line per block, aligned by column)</label>
+      <textarea
+        id="tab-lyrics"
+        class="tab-textarea tab-lyrics mono"
+        spellcheck="false"
+        rows="2"
+        placeholder="Our          day has come"
+        bind:value={lyricsText}
+      ></textarea>
+
+      {#if tabParse.chords.length > 0 || lyricChars.length > 0}
+        <div class="align-preview" aria-label="Detected chords and lyrics aligned to the tab">
+          <div class="align-track" style="width: {previewWidth}px">
+            {#each tabParse.chords as chord, i (i)}
+              {#if chord.name}
+                <span class="align-chord mono" style="left: {chord.x - CONTENT_X}px">{chord.name}</span>
+              {/if}
+            {/each}
+            {#each lyricChars as c, i (i)}
+              {#if c.char !== ' '}
+                <span class="align-char" style="left: {c.x - CONTENT_X}px">{c.char}</span>
+              {/if}
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      {#if lyricAlignment.misaligned > 0}
+        <p class="notice" role="status">
+          {lyricAlignment.misaligned} lyric word(s) could not reach their column, because the text before them is wider.
+        </p>
       {/if}
 
       <div class="actions">
@@ -543,7 +613,13 @@
           type="button"
           class="btn"
           disabled={tabParse.notes.length === 0}
-          onclick={() => store.insertNotes(tabSpecs(), 'newLine', 'Guitar tab')}
+          onclick={() =>
+            store.insertNotes(
+              tabSpecs(),
+              'newLine',
+              'Guitar tab',
+              lyricAlignment.text === '' ? undefined : { text: lyricAlignment.text, stretches: lyricAlignment.stretches },
+            )}
         >+ Insert as New Line</button>
       </div>
     </div>
@@ -861,6 +937,42 @@
     height: 6px;
     border-radius: 50%;
     background: var(--ink-muted);
+  }
+
+  .tab-lyrics {
+    min-height: 0;
+  }
+
+  /* Chords and lyrics aligned to the tab columns, like the sheet's lyric strip. */
+  .align-preview {
+    overflow-x: auto;
+    background: var(--bg-surface);
+    border: var(--border-ink);
+    border-radius: var(--radius-control);
+  }
+
+  .align-track {
+    position: relative;
+    height: 52px;
+    min-width: 100%;
+  }
+
+  .align-chord,
+  .align-char {
+    position: absolute;
+    white-space: pre;
+  }
+
+  .align-chord {
+    top: 4px;
+    font: 700 13px/1 var(--font-mono);
+    color: var(--ink-primary);
+  }
+
+  .align-char {
+    top: 28px;
+    font: 500 16px/1 var(--font-ui);
+    color: var(--ink-primary);
   }
 
   .tab-textarea {
