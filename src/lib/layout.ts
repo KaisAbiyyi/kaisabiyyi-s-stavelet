@@ -39,7 +39,8 @@ export const STRETCH_DOT_SPACING = 10;
 
 /** Right-edge hit zone: pointer within this many px of note.x + note.width. */
 export const RESIZE_HANDLE_PX = 8;
-export const MIN_NOTE_WIDTH = 28;
+/** Narrowest note: one 1/16 step (SPEC-v3 §3, §5.1). Matches SNAP_MIN_WIDTH so saved widths survive reload. */
+export const MIN_NOTE_WIDTH = 20;
 export const DEFAULT_NOTE_WIDTH = 56;
 /** A computed stretch at or below this value removes the key from line.stretches. */
 export const STRETCH_CLEAR_THRESHOLD = 0.5;

@@ -62,8 +62,13 @@
     return lit;
   });
 
+  /** MIDI of the note selected on the sheet, so its key lights up while it is selected. */
+  const selectedMidi = $derived(
+    store.findLine(store.selectedLineId ?? '')?.notes.find((n) => n.id === store.selectedNoteId)?.midi ?? null,
+  );
+
   function isLit(midi: number): boolean {
-    return pressed === midi || playingMidis.has(midi);
+    return pressed === midi || playingMidis.has(midi) || selectedMidi === midi;
   }
 
   function press(midi: number): void {

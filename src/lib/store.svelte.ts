@@ -3,9 +3,19 @@
 import { CONTENT_X, DEFAULT_NOTE_WIDTH, DOWNSTREAM_TOLERANCE, MIN_NOTE_WIDTH, buildCharLayout, createLyricMeasurer, removeNoteWithStretchCleanup } from './layout';
 import type { TextMeasurer } from './layout';
 import { clamp, clampMidi, snapWidth, snapX } from './music';
+import { handForMidi } from './guitar';
 import { resumeAudio, startPlayback } from './audio';
 import type { LaneHost } from './canvas/controller';
-import type { AccidentalPref, Hand, NoteSpan, PlaybackHandle, SheetLine, SnapDivision, SongProject } from './types';
+import type {
+  AccidentalPref,
+  Hand,
+  HandAssignMode,
+  NoteSpan,
+  PlaybackHandle,
+  SheetLine,
+  SnapDivision,
+  SongProject,
+} from './types';
 
 // ---- Constants --------------------------------------------------------------
 
@@ -238,7 +248,11 @@ class SongStore {
   revision = $state(0);
   undoCount = $state(0);
   activeOctave = $state(DEFAULT_OCTAVE);
-  activeHand = $state<Hand>('RH');
+  /** Hand for new notes. Auto assigns by pitch (SPEC-v3 §6.2); RH and LH fix it (SPEC-v3 §8.3). */
+  handMode = $state<HandAssignMode>('auto');
+  /** Note selected on the sheet, so the lane inspector and the piano can follow it (SPEC-v3 §8.2, §8.3). */
+  selectedLineId = $state<string | null>(null);
+  selectedNoteId = $state<string | null>(null);
   activeAccidental = $state<AccidentalPref>('sharp');
   /** Rhythmic snap for move, resize and placement (SPEC-v3 §5.1). Default 1/4 = 20px sixteenth grid. */
   snapDivision = $state<SnapDivision>('1/4');
@@ -303,12 +317,13 @@ class SongStore {
       getLine: () => this.findLine(lineId) ?? detached,
       getContainerWidth: containerWidth,
       getActiveOctave: () => this.activeOctave,
-      getActiveHand: () => this.activeHand,
+      getActiveHand: (midi) => this.handFor(midi),
       getActiveAccidental: () => this.activeAccidental,
       getSnapDivision: () => this.snapDivision,
       beginEdit: () => this.beginEdit(),
       endEdit: (changed) => this.endEdit(changed),
       onChange: () => this.markDirty(),
+      onSelectionChange: (noteId) => this.setSelectedNote(lineId, noteId),
     };
   }
 
@@ -515,7 +530,7 @@ class SongStore {
       x,
       width: snapWidth(DEFAULT_NOTE_WIDTH, division),
       accidental: this.activeAccidental,
-      hand: this.activeHand,
+      hand: this.handFor(midi),
     });
     this.endEdit(true);
     return true;
@@ -525,8 +540,24 @@ class SongStore {
     if (Number.isFinite(octave)) this.activeOctave = clampOctave(octave);
   }
 
-  setActiveHand(hand: Hand): void {
-    this.activeHand = hand;
+  setHandMode(mode: HandAssignMode): void {
+    this.handMode = mode;
+  }
+
+  /** Hand for a new note at `midi` under the current hand mode. */
+  handFor(midi: number): Hand {
+    return this.handMode === 'auto' ? handForMidi(midi) : this.handMode;
+  }
+
+  /** Records the note selected on a lane. Clearing only applies when that lane owns the selection. */
+  setSelectedNote(lineId: string, noteId: string | null): void {
+    if (noteId !== null) {
+      this.selectedLineId = lineId;
+      this.selectedNoteId = noteId;
+    } else if (this.selectedLineId === lineId) {
+      this.selectedLineId = null;
+      this.selectedNoteId = null;
+    }
   }
 
   setSnapDivision(division: SnapDivision): void {

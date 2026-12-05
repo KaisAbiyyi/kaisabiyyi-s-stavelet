@@ -48,13 +48,17 @@
 {/if}
 
 <style>
-  /* Desktop: a fixed card on the right, clear of the sheet (SPEC-v3 §8.1). */
+  /*
+   * Desktop: a fixed card on the right, clear of the sheet (SPEC-v3 §8.1). The top edge sits below
+   * the measured toolbar (--toolbar-h, set by Toolbar), so the two-row header is never covered.
+   * With no measurement yet, the fallback gives the spec's 68px.
+   */
   .dock {
     position: fixed;
-    top: 68px;
+    top: calc(var(--toolbar-h, 56px) + 12px);
     right: 20px;
     width: 400px;
-    max-height: calc(100vh - 88px);
+    max-height: calc(100vh - var(--toolbar-h, 56px) - 32px);
     z-index: 25;
     display: flex;
     flex-direction: column;

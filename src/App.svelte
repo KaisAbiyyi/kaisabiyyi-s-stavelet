@@ -56,6 +56,8 @@
       {#each store.lines as line (line.id)}
         <SheetLane lineId={line.id} />
       {/each}
+
+      <button type="button" class="btn add-line" onclick={() => store.addLine()}>+ Add New Line</button>
     </section>
 
     <StudioDock />
@@ -87,6 +89,7 @@
   /* With the dock open, the sheet keeps the left of the screen clear of the fixed card (SPEC-v3 §8.1). */
   @media (min-width: 1024px) {
     .workspace.docked {
+      width: auto;
       max-width: none;
       margin: 0 432px 0 0;
     }
@@ -102,6 +105,10 @@
     display: flex;
     flex-direction: column;
     gap: 20px;
+  }
+
+  .add-line {
+    align-self: flex-start;
   }
 
   .legend {

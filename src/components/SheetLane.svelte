@@ -2,14 +2,40 @@
   import { untrack } from 'svelte';
   import { store } from '../lib/store.svelte';
   import { SheetController } from '../lib/canvas/controller';
+  import { analyzeLinePlayability } from '../lib/ergonomics';
+  import { formatBeatDuration, midiLabel } from '../lib/music';
 
   let { lineId }: { lineId: string } = $props();
 
   let canvas: HTMLCanvasElement | undefined = $state();
   let scroller: HTMLDivElement | undefined = $state();
 
+  const line = $derived(store.findLine(lineId));
   const index = $derived(store.indexOfLine(lineId));
-  const noteCount = $derived(store.findLine(lineId)?.notes.length ?? 0);
+  const noteCount = $derived(line?.notes.length ?? 0);
+  const stretchCount = $derived(Object.keys(line?.stretches ?? {}).length);
+
+  /** Summary of the line's difficulty: shown only when a HARD or IMPOSSIBLE chord exists (SPEC-v3 §8.3). */
+  const difficulty = $derived.by((): { label: string; impossible: boolean } | null => {
+    if (!line) return null;
+    const assessments = analyzeLinePlayability(line.notes);
+    if (assessments.some((a) => a.level === 'impossible')) return { label: '! IMPOSSIBLE', impossible: true };
+    if (assessments.some((a) => a.level === 'hard')) return { label: 'HARD', impossible: false };
+    return null;
+  });
+
+  /** The note selected on this lane, for the inspector bar. */
+  const selected = $derived.by(() => {
+    if (!line || store.selectedLineId !== lineId || store.selectedNoteId === null) return null;
+    return line.notes.find((n) => n.id === store.selectedNoteId) ?? null;
+  });
+
+  const isPlayingHere = $derived(store.playing && store.playhead?.lineIndex === index);
+
+  function togglePlayLine(): void {
+    if (isPlayingHere) store.stopPlayback();
+    else store.playLine(lineId);
+  }
 
   // Non-reactive: the controller and the scroller width are plain imperative state.
   let controller: SheetController | null = null;
@@ -75,9 +101,45 @@
   onpointerdowncapture={() => store.setActiveLine(lineId)}
 >
   <header class="lane-head">
-    <span>LINE {String(index + 1).padStart(2, '0')}</span>
-    <span>{noteCount} {noteCount === 1 ? 'note' : 'notes'}</span>
+    <div class="head-left">
+      <span class="line-name">LINE {String(index + 1).padStart(2, '0')}</span>
+      <span class="lyric-pill" title={line?.text ?? ''}>{line?.text || 'No lyric'}</span>
+      <span class="count mono">{noteCount} {noteCount === 1 ? 'note' : 'notes'}</span>
+      {#if difficulty}
+        <span class="difficulty" class:impossible={difficulty.impossible}>{difficulty.label}</span>
+      {/if}
+    </div>
+
+    <div class="head-right">
+      <button
+        type="button"
+        class="lane-btn"
+        aria-label={isPlayingHere ? `Stop line ${index + 1}` : `Play line ${index + 1} only`}
+        onclick={togglePlayLine}
+      >{isPlayingHere ? '■ Stop' : '▶ Line'}</button>
+      {#if stretchCount > 0}
+        <button
+          type="button"
+          class="lane-btn"
+          title="Remove the lyric stretches on this line and move the notes back"
+          onclick={() => store.resetLineStretches(lineId)}
+        >Reset Stretch</button>
+      {/if}
+    </div>
   </header>
+
+  {#if selected}
+    <div class="inspector" role="group" aria-label="Selected note">
+      <span class="note-chip mono">{midiLabel(selected.midi, selected.accidental)}</span>
+      <button type="button" class="lane-btn" onclick={() => controller?.toggleSelectedHand()}>
+        {selected.hand} → {selected.hand === 'RH' ? 'LH' : 'RH'}
+      </button>
+      <button type="button" class="lane-btn danger" onclick={() => controller?.deleteSelected()}>
+        Delete {midiLabel(selected.midi, selected.accidental)} · {formatBeatDuration(selected.width)}
+      </button>
+    </div>
+  {/if}
+
   <div class="scroller" bind:this={scroller}>
     <canvas bind:this={canvas} aria-label={`Note sheet for line ${index + 1}`}></canvas>
   </div>
@@ -87,5 +149,92 @@
   .lane.is-active .lane-head {
     background: var(--ink-primary);
     color: var(--bg-surface);
+  }
+
+  .lane-head {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+
+  .head-left,
+  .head-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  .line-name {
+    white-space: nowrap;
+  }
+
+  .lyric-pill {
+    max-width: 260px;
+    padding: 3px 10px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+    border: var(--border-ink);
+    border-radius: 999px;
+    font: 500 12px/1.2 var(--font-ui);
+    text-transform: none;
+    letter-spacing: 0;
+  }
+
+  .count {
+    white-space: nowrap;
+  }
+
+  .difficulty {
+    padding: 3px 8px;
+    background: var(--diff-hard-bg);
+    color: var(--diff-hard-ink);
+    border: var(--border-ink);
+    border-radius: var(--radius-control);
+    font: 700 11px/1 var(--font-mono);
+    white-space: nowrap;
+  }
+
+  .difficulty.impossible {
+    background: var(--diff-impossible-bg);
+    color: var(--diff-impossible-ink);
+  }
+
+  .lane-btn {
+    min-height: 26px;
+    padding: 2px 8px;
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+    border: var(--border-ink);
+    border-radius: var(--radius-control);
+    font: 600 11px/1 var(--font-ui);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .lane-btn.danger {
+    background: var(--accent);
+    color: var(--bg-surface);
+  }
+
+  .inspector {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--bg-surface);
+    border-bottom: var(--border-ink);
+  }
+
+  .note-chip {
+    padding: 3px 8px;
+    background: var(--bg-subtle);
+    border: var(--border-ink);
+    border-radius: var(--radius-note);
+    font: 700 12px/1 var(--font-mono);
   }
 </style>

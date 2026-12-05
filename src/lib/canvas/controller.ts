@@ -66,7 +66,10 @@ export interface LaneHost {
   /** Width of the scroll container in CSS px; the canvas grows past it when needed. */
   getContainerWidth(): number;
   getActiveOctave(): number;
-  getActiveHand(): Hand;
+  /** Hand for a new note at this pitch: the Auto rule for `midi`, or the fixed RH/LH choice (SPEC-v3 §6.2). */
+  getActiveHand(midi: number): Hand;
+  /** Reports the selected note's id, or null when the selection clears, so the lane inspector can follow it. */
+  onSelectionChange?(noteId: string | null): void;
   getActiveAccidental(): AccidentalPref;
   /** Active rhythmic snap division (SPEC-v3 §5.1). Move, resize and placement snap to it unless Alt is held. */
   getSnapDivision(): SnapDivision;
@@ -231,7 +234,10 @@ export class SheetController {
     const had = this.selectedId !== null;
     this.selectedId = null;
     if (selectionOwner === this) selectionOwner = null;
-    if (had) this.draw();
+    if (had) {
+      this.host.onSelectionChange?.(null);
+      this.draw();
+    }
   }
 
   /** Removes the selected note. Returns false when nothing is selected. */
@@ -329,7 +335,7 @@ export class SheetController {
       width: this.creationWidth(),
       slotKey: slot.slotKey,
       isBlack: slot.isBlack,
-      hand: this.host.getActiveHand(),
+      hand: this.host.getActiveHand(midi),
       label: midiLabel(midi, this.host.getActiveAccidental()),
     };
   }
@@ -374,11 +380,13 @@ export class SheetController {
     if (id === null) {
       this.selectedId = null;
       if (selectionOwner === this) selectionOwner = null;
+      this.host.onSelectionChange?.(null);
       return;
     }
     if (selectionOwner && selectionOwner !== this) selectionOwner.clearSelection();
     selectionOwner = this;
     this.selectedId = id;
+    this.host.onSelectionChange?.(id);
   }
 
   private selectedNote(): NoteSpan | null {
@@ -512,7 +520,7 @@ export class SheetController {
       x: snapX(p.x, this.host.getSnapDivision(), e.altKey),
       width: this.creationWidth(),
       accidental: this.host.getActiveAccidental(),
-      hand: this.host.getActiveHand(),
+      hand: this.host.getActiveHand(midi),
     };
 
     this.host.beginEdit();
@@ -658,7 +666,8 @@ export class SheetController {
 
   // ---- Keyboard ---------------------------------------------------------------
 
-  private shiftSelectedOctave(delta: number): boolean {
+  /** Moves the selected note by whole octaves. Used by the ArrowUp/ArrowDown keys and the lane inspector. */
+  shiftSelectedOctave(delta: number): boolean {
     const note = this.selectedNote();
     if (!note) return false;
     const next = shiftOctave(note.midi, delta);
@@ -672,7 +681,8 @@ export class SheetController {
     return true;
   }
 
-  private toggleSelectedAccidental(): boolean {
+  /** Switches the selected black key between sharp and flat. Used by the A key and the lane inspector. */
+  toggleSelectedAccidental(): boolean {
     const note = this.selectedNote();
     if (!note || !isBlackKey(note.midi)) return false;
     this.beginAction();
@@ -682,7 +692,8 @@ export class SheetController {
     return true;
   }
 
-  private toggleSelectedHand(): boolean {
+  /** Switches the selected note between RH and LH. Used by the H key and the lane inspector. */
+  toggleSelectedHand(): boolean {
     const note = this.selectedNote();
     if (!note) return false;
     this.beginAction();
