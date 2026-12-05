@@ -127,6 +127,16 @@
     </div>
   </div>
 
+  <div class="group">
+    <button
+      type="button"
+      class="btn"
+      class:btn-primary={store.converterOpen}
+      aria-pressed={store.converterOpen}
+      onclick={() => store.toggleConverter()}
+    >Tab → Piano</button>
+  </div>
+
   <div class="group end">
     <button
       type="button"

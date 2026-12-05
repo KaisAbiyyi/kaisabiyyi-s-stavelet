@@ -1,6 +1,7 @@
 <script lang="ts">
   import Toolbar from './components/Toolbar.svelte';
   import LyricInput from './components/LyricInput.svelte';
+  import TabConverter from './components/TabConverter.svelte';
   import SheetLane from './components/SheetLane.svelte';
   import { store } from './lib/store.svelte';
   import { resumeAudio, startPlayback } from './lib/audio';
@@ -85,6 +86,10 @@
 
   <main class="workspace">
     <LyricInput />
+
+    {#if store.converterOpen}
+      <TabConverter />
+    {/if}
 
     <section class="sheet-stack" aria-label="Sheet lines">
       {#each store.lines as line (line.id)}
