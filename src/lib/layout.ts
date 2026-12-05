@@ -1,8 +1,16 @@
 // Keyline — lyric measurement, non-destructive stretch math, overlap sub-lanes (SPEC.md §6.3, §6.4).
 // Everything here is pure: canvas access is injected via a TextMeasurer so the math is testable.
 
-import type { CharLayout, NoteSpan, SheetLine, SubLaneAssignment } from './types';
-import { GRID_HEIGHT, ROW_HEIGHT, slotKeyForMidi } from './music';
+import type { CharLayout, NoteSpan, PitchSlot, RowBand, SheetLine, SubLaneAssignment, VerticalLayout } from './types';
+import {
+  GRID_HEIGHT,
+  NATURAL_PC,
+  ROW_COUNT,
+  ROW_HEIGHT,
+  SHARP_AFTER_ROWS,
+  clamp,
+  slotKeyForMidi,
+} from './music';
 
 // ---- Canvas geometry (§6.3) ------------------------------------------------
 
@@ -42,6 +50,19 @@ export const DOWNSTREAM_TOLERANCE = 2;
 
 /** Height available inside a row for note blocks: ROW_HEIGHT - 4 (24px). */
 export const NOTE_BAND_HEIGHT = ROW_HEIGHT - 4;
+
+// ---- Dynamic vertical layout (SPEC-v2 A.2) ---------------------------------
+
+/** Fixed height of every note block; the monospace label always fits (SPEC-v2 A.1). */
+export const NOTE_BLOCK_HEIGHT = 24;
+/** Vertical gap between stacked note blocks. */
+export const SUB_LANE_GAP = 3;
+/** Distance from one sub-lane's top to the next: 27px. */
+export const SUB_LANE_STEP = NOTE_BLOCK_HEIGHT + SUB_LANE_GAP;
+/** Padding above and below stacked blocks in an expanded natural row (2px each). */
+export const ROW_PAD_Y = 2;
+/** Fixed pixel magnetic radius around valid black-key borders (replaces SNAP_RATIO for v2). */
+export const SNAP_PX = 6;
 
 // ---- Canvas width (§6.3) ---------------------------------------------------
 
@@ -307,4 +328,87 @@ export function computeCanvasWidth(
   charLayout: readonly CharLayout[],
 ): number {
   return Math.max(containerWidth, computeMaxContentRight(notes, charLayout) + CANVAS_TRAILING_PAD);
+}
+
+// ---- Dynamic vertical layout (SPEC-v2 A.4, A.5) ----------------------------
+
+/**
+ * Computes row bands from the sub-lane assignments. A natural row grows with its
+ * stacked notes; a black-key border gets an extra seam only when it has 2+ stacked notes.
+ */
+export function computeVerticalLayout(subLanes: ReadonlyMap<string, SubLaneAssignment>): VerticalLayout {
+  const natLanes = [1, 1, 1, 1, 1, 1, 1];
+  const blackLanes = [0, 0, 0, 0, 0, 0, 0];
+
+  for (const { slotKey, subLaneCount } of subLanes.values()) {
+    if (Number.isInteger(slotKey)) {
+      natLanes[slotKey] = Math.max(natLanes[slotKey], subLaneCount);
+    } else {
+      const r = Math.floor(slotKey);
+      blackLanes[r] = Math.max(blackLanes[r], subLaneCount);
+    }
+  }
+
+  const rows: RowBand[] = [];
+  let y = 0;
+  for (let row = 0; row < ROW_COUNT; row++) {
+    const lanes = natLanes[row];
+    const height = lanes * SUB_LANE_STEP + 1;
+    const bLanes = SHARP_AFTER_ROWS.has(row) ? blackLanes[row] : 0;
+    const seamAfterHeight = bLanes >= 2 ? (bLanes - 1) * SUB_LANE_STEP : 0;
+    const borderAfterY = y + height + seamAfterHeight / 2;
+    rows.push({ row, top: y, height, lanes, seamAfterHeight, blackLanesAfter: bLanes, borderAfterY });
+    y += height + seamAfterHeight;
+  }
+
+  return { rows, gridHeight: y, lyricStripY: y, canvasHeight: y + LYRIC_STRIP_HEIGHT };
+}
+
+/**
+ * Top-left Y and height (always NOTE_BLOCK_HEIGHT) of a note block in the dynamic layout.
+ * Natural rows stack downward from the row top; black-key blocks are centred on the border
+ * and stack around the seam midpoint.
+ */
+export function slotBlockY(slotKey: number, subLane: number, vLayout: VerticalLayout): { y: number; h: number } {
+  if (Number.isInteger(slotKey)) {
+    const band = vLayout.rows[slotKey];
+    const lane = Math.min(subLane, Math.max(0, band.lanes - 1));
+    return { y: band.top + ROW_PAD_Y + lane * SUB_LANE_STEP, h: NOTE_BLOCK_HEIGHT };
+  }
+
+  const band = vLayout.rows[Math.floor(slotKey)];
+  const count = Math.max(1, band.blackLanesAfter);
+  const lane = Math.min(subLane, count - 1);
+  const stackHeight = count * NOTE_BLOCK_HEIGHT + (count - 1) * SUB_LANE_GAP;
+  const stackTop = band.borderAfterY - stackHeight / 2;
+  return { y: stackTop + lane * SUB_LANE_STEP, h: NOTE_BLOCK_HEIGHT };
+}
+
+/**
+ * Maps a local Y inside the dynamic grid to a pitch slot. Valid black-key borders are checked
+ * first, within SNAP_PX of the row edge or across the seam; otherwise the natural row whose
+ * band contains Y is returned.
+ */
+export function yToPitchSlotInLayout(localY: number, vLayout: VerticalLayout): PitchSlot {
+  const y = clamp(Number.isFinite(localY) ? localY : 0, 0, vLayout.gridHeight - 0.01);
+
+  for (const r of SHARP_AFTER_ROWS) {
+    const band = vLayout.rows[r];
+    const zoneTop = band.top + band.height - SNAP_PX;
+    const zoneBottom = band.top + band.height + band.seamAfterHeight + SNAP_PX;
+    if (y >= zoneTop && y < zoneBottom) {
+      return { pitchClass: NATURAL_PC[r] + 1, isBlack: true, centerY: band.borderAfterY, slotKey: r + 0.5 };
+    }
+  }
+
+  let row = ROW_COUNT - 1;
+  for (let r = 0; r < ROW_COUNT; r++) {
+    const band = vLayout.rows[r];
+    if (y < band.top + band.height + band.seamAfterHeight) {
+      row = r;
+      break;
+    }
+  }
+  const band = vLayout.rows[row];
+  return { pitchClass: NATURAL_PC[row], isBlack: false, centerY: band.top + band.height / 2, slotKey: row };
 }

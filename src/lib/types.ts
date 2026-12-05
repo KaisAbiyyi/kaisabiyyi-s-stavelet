@@ -88,3 +88,35 @@ export interface PlaybackOptions {
 export interface PlaybackHandle {
   stop(): void;
 }
+
+/** Vertical band of one natural row in the dynamic layout (SPEC-v2 A.3). */
+export interface RowBand {
+  /** Natural row index 0..6 (C..B). */
+  row: number;
+  /** Top Y of this natural row in CSS px. */
+  top: number;
+  /** Dynamic height of this natural row: lanes * 27 + 1 (28px for 1 lane, 55px for 2, 82px for 3). */
+  height: number;
+  /** Max simultaneous stacked natural notes in this row (min 1). */
+  lanes: number;
+  /**
+   * Extra vertical seam inserted AFTER this row when >= 2 black-key notes overlap
+   * on border `row + 0.5`. Always 0 when blackLanes <= 1 or row is not in SHARP_AFTER_ROWS.
+   */
+  seamAfterHeight: number;
+  /** Max simultaneous stacked black-key notes on border `row + 0.5` (0 if none). */
+  blackLanesAfter: number;
+  /**
+   * Vertical centre of border `row + 0.5` (the seam midpoint):
+   * `top + height + seamAfterHeight / 2`. Undefined/unused for row 6.
+   */
+  borderAfterY: number;
+}
+
+/** Dynamic vertical layout of the whole grid plus the lyric strip (SPEC-v2 A.3). */
+export interface VerticalLayout {
+  rows: RowBand[]; // Always length 7 (indices 0..6)
+  gridHeight: number;
+  lyricStripY: number; // Equals gridHeight
+  canvasHeight: number; // gridHeight + LYRIC_STRIP_HEIGHT
+}
