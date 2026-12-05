@@ -1,0 +1,243 @@
+/* Keyline — design tokens and base styles (SPEC.md §3, Soft Light Neobrutalism).
+   Tailwind v4 provides the reset and layout utilities for the UI shell; every colour and
+   geometry value below comes from the spec's token list. */
+
+@import "tailwindcss";
+
+:root {
+  /* Colour tokens (§3). Never introduce extra bright colours, gradients or blur. */
+  --bg-page: #F6F4EF;
+  --bg-surface: #FFFDF9;
+  --bg-subtle: #EDEAE2;
+  --ink-primary: #1F1E1C;
+  --ink-muted: #7C776E;
+  --grid-line: #E2DDD3;
+  --accent: #D97757;
+  --note-white-rh: #FFFDF9;
+  --note-white-lh: #E9E4D8;
+  --note-black-rh: #2B2A27;
+  --note-black-lh: #57534E;
+
+  /* Typography (§3). */
+  --font-ui: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  /* Geometry (§3): 1.5px ink borders, hard offset shadows without blur. */
+  --border-ink: 1.5px solid var(--ink-primary);
+  --shadow-card: 3px 3px 0px var(--ink-primary);
+  --shadow-control: 2px 2px 0px var(--ink-primary);
+  --shadow-none: 0px 0px 0px var(--ink-primary);
+  --radius-card: 10px;
+  --radius-control: 6px;
+  --radius-note: 4px;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg-page);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+*:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 2px;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Cards and sheet containers: 10px radius, 3px hard shadow. */
+.card {
+  background: var(--bg-surface);
+  border: var(--border-ink);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+}
+
+/* Buttons: 6px radius, 2px hard shadow; pressed state drops the shadow and shifts 2px. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 12px;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: var(--border-ink);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-control);
+  font: 600 13px/1 var(--font-ui);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: transform 60ms ease, box-shadow 60ms ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: var(--shadow-none);
+}
+
+.btn:disabled {
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+/* Primary CTA: the accent is reserved for the primary action and active toggles. */
+.btn-primary {
+  background: var(--accent);
+  color: var(--bg-surface);
+}
+
+.btn-icon {
+  min-width: 32px;
+  padding: 4px 0;
+}
+
+/* Segmented control (RH | LH, # | b). The active segment uses the accent. */
+.segmented {
+  display: inline-flex;
+  border: var(--border-ink);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-control);
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.segmented > button {
+  min-width: 36px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 0;
+  border-right: var(--border-ink);
+  background: transparent;
+  color: var(--ink-primary);
+  font: 600 13px/1 var(--font-mono);
+  cursor: pointer;
+}
+
+.segmented > button:last-child {
+  border-right: 0;
+}
+
+.segmented > button[aria-pressed='true'] {
+  background: var(--accent);
+  color: var(--bg-surface);
+}
+
+.segmented > button:not([aria-pressed='true']):hover {
+  background: var(--bg-subtle);
+}
+
+/* Inputs: 6px radius, 1.5px ink border, no shadow. */
+.input {
+  min-height: 32px;
+  padding: 4px 8px;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: var(--border-ink);
+  border-radius: var(--radius-control);
+  font: 500 14px/1.4 var(--font-ui);
+}
+
+.input-mono {
+  font-family: var(--font-mono);
+}
+
+.input-title {
+  font-weight: 700;
+  font-size: 16px;
+  width: 280px;
+  max-width: 100%;
+}
+
+.input-bpm {
+  width: 84px;
+  font-family: var(--font-mono);
+  text-align: center;
+}
+
+.toolbar-label {
+  font: 600 11px/1 var(--font-mono);
+  color: var(--ink-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.notice {
+  margin: 0;
+  padding: 6px 10px;
+  background: var(--bg-subtle);
+  border: var(--border-ink);
+  border-radius: var(--radius-control);
+  font: 500 13px/1.4 var(--font-ui);
+}
+
+.legend {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+/* Sheet lane: one card per lyric line, with its canvas in a horizontal scroller. */
+.lane {
+  overflow: hidden;
+}
+
+.lane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--bg-subtle);
+  border-bottom: var(--border-ink);
+  font: 600 11px/1 var(--font-mono);
+  color: var(--ink-muted);
+  letter-spacing: 0.04em;
+}
+
+.scroller {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.scroller canvas {
+  display: block;
+}
+
+/* Collapsible lyric editor. */
+.lyric-textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 120px;
+  resize: vertical;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: var(--border-ink);
+  border-radius: var(--radius-control);
+  font: 500 16px/1.6 var(--font-ui);
+}
+
+.lyric-textarea:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 2px;
+}
+
+.section-title {
+  font: 700 14px/1 var(--font-ui);
+  margin: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn {
+    transition: none;
+  }
+}

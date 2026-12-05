@@ -1,0 +1,654 @@
+// Keyline — pointer and keyboard state machine for one sheet lane (SPEC.md §6.3, §6.4, §7).
+// Mutates the live SheetLine supplied by the host, redraws through renderer.ts, and reports
+// each edit so the host can persist it and group it into one undo step.
+
+import { playNote, resumeAudio } from '../audio';
+import {
+  CANVAS_HEIGHT,
+  CONTENT_X,
+  DEFAULT_NOTE_WIDTH,
+  GUTTER_W,
+  assignSubLanes,
+  buildCharLayout,
+  computeCanvasWidth,
+  computeStretchResize,
+  createLyricMeasurer,
+  findAnchorCharIndex,
+  isOnResizeHandle,
+  normalResizeWidth,
+  snapshotDownstream,
+  type StretchResizeStart,
+  type TextMeasurer,
+} from '../layout';
+import {
+  GRID_HEIGHT,
+  isBlackKey,
+  midiForSlot,
+  midiLabel,
+  shiftOctave,
+  withPitchClass,
+  yToPitchSlot,
+} from '../music';
+import type { AccidentalPref, CharLayout, Hand, NoteSpan, SheetLine, SubLaneAssignment } from '../types';
+import {
+  drawSheet,
+  fitCanvas,
+  noteBlockRect,
+  readPalette,
+  type GhostPreview,
+  type Palette,
+  type Point,
+  type SheetRenderModel,
+} from './renderer';
+
+/** Idle time after the last wheel tick before the octave-scroll undo step is closed. */
+const WHEEL_SESSION_MS = 350;
+
+/** Services the controller needs from the surrounding app (store, toolbar state). */
+export interface LaneHost {
+  /** The live line object. The controller mutates it in place. */
+  getLine(): SheetLine;
+  /** Width of the scroll container in CSS px; the canvas grows past it when needed. */
+  getContainerWidth(): number;
+  getActiveOctave(): number;
+  getActiveHand(): Hand;
+  getActiveAccidental(): AccidentalPref;
+  /** Opens one undo step before a mutation. */
+  beginEdit(): void;
+  /** Closes the undo step. `changed` is false when nothing was modified, so the step can be discarded. */
+  endEdit(changed: boolean): void;
+  /** Called after every mutation so the host can persist and re-render dependent UI. */
+  onChange(): void;
+}
+
+type Hit = { kind: 'edge'; noteId: string } | { kind: 'body'; noteId: string } | { kind: 'empty' };
+
+interface LaneLayout {
+  charLayout: CharLayout[];
+  subLanes: Map<string, SubLaneAssignment>;
+  canvasWidth: number;
+}
+
+interface MoveGesture {
+  kind: 'move';
+  noteId: string;
+  grabOffsetX: number;
+  changed: boolean;
+}
+
+interface ResizeGesture {
+  kind: 'resize';
+  noteId: string;
+  startX: number;
+  startWidth: number;
+  /** Non-null when the drag started with Ctrl/Cmd held: the lyric stretch mode. */
+  stretch: StretchResizeStart | null;
+  changed: boolean;
+}
+
+type Gesture = MoveGesture | ResizeGesture;
+
+interface WheelSession {
+  noteId: string;
+  changed: boolean;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+/** Only one lane can own a note selection, so keyboard shortcuts act on one lane. */
+let selectionOwner: SheetController | null = null;
+
+function makeNoteId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+  return `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT';
+}
+
+function cursorFor(hit: Hit, p: Point): string {
+  if (hit.kind === 'edge') return 'ew-resize';
+  if (hit.kind === 'body') return 'grab';
+  if (p.y < GRID_HEIGHT && p.x >= GUTTER_W) return 'crosshair';
+  return 'default';
+}
+
+export class SheetController {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly host: LaneHost;
+  private readonly measure: TextMeasurer;
+  private palette: Palette;
+  private cssWidth = 0;
+  private selectedId: string | null = null;
+  private gesture: Gesture | null = null;
+  private pointer: Point | null = null;
+  private ctrlHeld = false;
+  private playheadX: number | null = null;
+  private wheel: WheelSession | null = null;
+  private attached = false;
+
+  constructor(canvas: HTMLCanvasElement, host: LaneHost) {
+    this.canvas = canvas;
+    this.host = host;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Keyline: 2D canvas context is unavailable');
+    const rawMeasure = createLyricMeasurer(ctx);
+    const cache = new Map<string, number>();
+    this.measure = (ch: string): number => {
+      const cached = cache.get(ch);
+      if (cached !== undefined) return cached;
+      const width = rawMeasure(ch);
+      cache.set(ch, width);
+      return width;
+    };
+
+    this.palette = readPalette(canvas);
+  }
+
+  // ---- Lifecycle ----------------------------------------------------------
+
+  /** Registers pointer, wheel and keyboard listeners and paints the sheet. */
+  attach(): void {
+    if (this.attached) return;
+    this.attached = true;
+    this.canvas.addEventListener('pointerdown', this.handlePointerDown);
+    this.canvas.addEventListener('pointermove', this.handlePointerMove);
+    this.canvas.addEventListener('pointerup', this.handlePointerUp);
+    this.canvas.addEventListener('pointercancel', this.handlePointerUp);
+    this.canvas.addEventListener('pointerleave', this.handlePointerLeave);
+    this.canvas.addEventListener('wheel', this.handleWheel, { passive: false });
+    window.addEventListener('keydown', this.handleWindowKeyDown);
+    window.addEventListener('keyup', this.handleWindowKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
+    this.draw();
+  }
+
+  /** Removes all listeners and closes any open undo step. */
+  destroy(): void {
+    if (!this.attached) return;
+    this.attached = false;
+    this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    this.canvas.removeEventListener('pointermove', this.handlePointerMove);
+    this.canvas.removeEventListener('pointerup', this.handlePointerUp);
+    this.canvas.removeEventListener('pointercancel', this.handlePointerUp);
+    this.canvas.removeEventListener('pointerleave', this.handlePointerLeave);
+    this.canvas.removeEventListener('wheel', this.handleWheel);
+    window.removeEventListener('keydown', this.handleWindowKeyDown);
+    window.removeEventListener('keyup', this.handleWindowKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
+    this.endGesture();
+    this.finishWheel();
+    if (selectionOwner === this) selectionOwner = null;
+  }
+
+  // ---- Public API ---------------------------------------------------------
+
+  /** Re-reads CSS tokens and repaints. Call after theme changes or external line edits. */
+  refresh(): void {
+    this.palette = readPalette(this.canvas);
+    this.draw();
+  }
+
+  /** Moves the playhead line, or hides it with null. */
+  setPlayhead(x: number | null): void {
+    this.playheadX = x;
+    this.draw();
+  }
+
+  getSelectedId(): string | null {
+    return this.selectedId;
+  }
+
+  /** Drops the selection without touching notes. */
+  clearSelection(): void {
+    const had = this.selectedId !== null;
+    this.selectedId = null;
+    if (selectionOwner === this) selectionOwner = null;
+    if (had) this.draw();
+  }
+
+  /** Removes the selected note. Returns false when nothing is selected. */
+  deleteSelected(): boolean {
+    const line = this.host.getLine();
+    const index = line.notes.findIndex((n) => n.id === this.selectedId);
+    if (index < 0) return false;
+    this.beginAction();
+    line.notes.splice(index, 1);
+    this.setSelection(null);
+    this.host.endEdit(true);
+    this.commit();
+    return true;
+  }
+
+  /**
+   * Keyboard shortcuts for the selected note (§7): Delete/Backspace, ArrowUp/Down,
+   * A (sharp/flat), H (hand). Returns true when the key was handled.
+   * Ignores keys typed into inputs and keys with Ctrl/Cmd/Alt (those belong to the app).
+   */
+  handleKeyDown(e: KeyboardEvent): boolean {
+    if (isEditableTarget(e.target)) return false;
+    if (e.ctrlKey || e.metaKey || e.altKey) return false;
+
+    switch (e.key) {
+      case 'Delete':
+      case 'Backspace':
+        return this.deleteSelected();
+      case 'ArrowUp':
+        return this.shiftSelectedOctave(1);
+      case 'ArrowDown':
+        return this.shiftSelectedOctave(-1);
+      case 'a':
+      case 'A':
+        return this.toggleSelectedAccidental();
+      case 'h':
+      case 'H':
+        return this.toggleSelectedHand();
+      default:
+        return false;
+    }
+  }
+
+  // ---- Layout and rendering -----------------------------------------------
+
+  private computeLayout(line: SheetLine): LaneLayout {
+    const charLayout = buildCharLayout(line, this.measure);
+    return {
+      charLayout,
+      subLanes: assignSubLanes(line.notes),
+      canvasWidth: computeCanvasWidth(this.host.getContainerWidth(), line.notes, charLayout),
+    };
+  }
+
+  private draw(): void {
+    const line = this.host.getLine();
+    const layout = this.computeLayout(line);
+    this.cssWidth = layout.canvasWidth;
+
+    const model: SheetRenderModel = {
+      cssWidth: layout.canvasWidth,
+      notes: line.notes,
+      charLayout: layout.charLayout,
+      subLanes: layout.subLanes,
+      selectedId: this.selectedId,
+      ghost: this.ghostFor(line, layout),
+      stretchBadge: this.badgeFor(line, layout),
+      playheadX: this.playheadX,
+      palette: this.palette,
+    };
+
+    const ctx = fitCanvas(this.canvas, layout.canvasWidth, CANVAS_HEIGHT);
+    drawSheet(ctx, model);
+  }
+
+  private ghostFor(line: SheetLine, layout: LaneLayout): GhostPreview | null {
+    const p = this.pointer;
+    if (!p || this.gesture !== null || p.y >= GRID_HEIGHT || p.x < GUTTER_W) return null;
+    if (this.hitTest(p, line, layout).kind !== 'empty') return null;
+
+    const slot = yToPitchSlot(p.y);
+    const midi = midiForSlot(slot, this.host.getActiveOctave());
+    return {
+      x: Math.max(CONTENT_X, p.x),
+      centerY: slot.centerY,
+      isBlack: slot.isBlack,
+      hand: this.host.getActiveHand(),
+      label: midiLabel(midi, this.host.getActiveAccidental()),
+    };
+  }
+
+  private badgeFor(line: SheetLine, layout: LaneLayout): Point | null {
+    const p = this.pointer;
+    if (!p || !this.ctrlHeld) return null;
+    if (this.gesture !== null) {
+      return this.gesture.kind === 'resize' && this.gesture.stretch !== null ? p : null;
+    }
+    return this.hitTest(p, line, layout).kind === 'edge' ? p : null;
+  }
+
+  // ---- Hit testing ---------------------------------------------------------
+
+  /** Resize handles take priority over bodies. Later notes are on top, so they are tested first. */
+  private hitTest(p: Point, line: SheetLine, layout: LaneLayout): Hit {
+    if (p.y < 0 || p.y >= GRID_HEIGHT || p.x < GUTTER_W) return { kind: 'empty' };
+
+    for (let i = line.notes.length - 1; i >= 0; i--) {
+      const note = line.notes[i];
+      const rect = noteBlockRect(note, layout.subLanes.get(note.id));
+      if (isOnResizeHandle(note, p.x) && p.y >= rect.y && p.y <= rect.y + rect.h) {
+        return { kind: 'edge', noteId: note.id };
+      }
+    }
+
+    for (let i = line.notes.length - 1; i >= 0; i--) {
+      const note = line.notes[i];
+      const rect = noteBlockRect(note, layout.subLanes.get(note.id));
+      if (p.x >= note.x && p.x <= note.x + note.width && p.y >= rect.y && p.y <= rect.y + rect.h) {
+        return { kind: 'body', noteId: note.id };
+      }
+    }
+
+    return { kind: 'empty' };
+  }
+
+  // ---- Selection and undo grouping ----------------------------------------
+
+  private setSelection(id: string | null): void {
+    if (id === null) {
+      this.selectedId = null;
+      if (selectionOwner === this) selectionOwner = null;
+      return;
+    }
+    if (selectionOwner && selectionOwner !== this) selectionOwner.clearSelection();
+    selectionOwner = this;
+    this.selectedId = id;
+  }
+
+  private selectedNote(): NoteSpan | null {
+    if (this.selectedId === null) return null;
+    const id = this.selectedId;
+    return this.host.getLine().notes.find((n) => n.id === id) ?? null;
+  }
+
+  /** Opens an undo step, first closing any open wheel step. */
+  private beginAction(): void {
+    this.finishWheel();
+    this.host.beginEdit();
+  }
+
+  /** Repaints and reports the change to the host. */
+  private commit(): void {
+    this.draw();
+    this.host.onChange();
+  }
+
+  private endGesture(): void {
+    const g = this.gesture;
+    if (!g) return;
+    this.gesture = null;
+    this.host.endEdit(g.changed);
+  }
+
+  private startWheel(noteId: string): WheelSession {
+    this.host.beginEdit();
+    const session: WheelSession = { noteId, changed: false, timer: undefined };
+    this.wheel = session;
+    return session;
+  }
+
+  private finishWheel(): void {
+    const session = this.wheel;
+    if (!session) return;
+    this.wheel = null;
+    if (session.timer !== undefined) clearTimeout(session.timer);
+    this.host.endEdit(session.changed);
+  }
+
+  // ---- Pointer handling -----------------------------------------------------
+
+  /** Pointer position in sheet coordinates (CSS px, origin at the canvas top-left). */
+  private localPoint(e: MouseEvent): Point {
+    const rect = this.canvas.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? this.cssWidth / rect.width : 1;
+    const scaleY = rect.height > 0 ? CANVAS_HEIGHT / rect.height : 1;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  }
+
+  private snapshotStretch(line: SheetLine, note: NoteSpan, layout: LaneLayout): StretchResizeStart {
+    const startRight = note.x + note.width;
+    const anchorIndex = findAnchorCharIndex(layout.charLayout, startRight);
+    return {
+      startWidth: note.width,
+      anchorIndex,
+      initialStretch: anchorIndex >= 0 ? (line.stretches[anchorIndex] ?? 0) : 0,
+      downstream: snapshotDownstream(line.notes, note.id, startRight),
+    };
+  }
+
+  private readonly handlePointerDown = (e: PointerEvent): void => {
+    if (e.button !== 0) return;
+    this.ctrlHeld = e.ctrlKey || e.metaKey;
+    this.finishWheel();
+    void resumeAudio();
+
+    const p = this.localPoint(e);
+    this.pointer = p;
+
+    if (p.x < GUTTER_W || p.y >= GRID_HEIGHT) {
+      this.setSelection(null);
+      this.draw();
+      return;
+    }
+
+    const line = this.host.getLine();
+    const layout = this.computeLayout(line);
+    const hit = this.hitTest(p, line, layout);
+
+    if (hit.kind !== 'empty') {
+      const note = line.notes.find((n) => n.id === hit.noteId);
+      if (!note) return;
+
+      this.setSelection(note.id);
+      this.host.beginEdit();
+      this.canvas.setPointerCapture(e.pointerId);
+
+      if (hit.kind === 'edge') {
+        const stretch = this.ctrlHeld ? this.snapshotStretch(line, note, layout) : null;
+        this.gesture = {
+          kind: 'resize',
+          noteId: note.id,
+          startX: p.x,
+          startWidth: note.width,
+          stretch,
+          changed: false,
+        };
+        this.canvas.style.cursor = 'ew-resize';
+      } else {
+        playNote(note.midi);
+        this.gesture = { kind: 'move', noteId: note.id, grabOffsetX: p.x - note.x, changed: false };
+        this.canvas.style.cursor = 'grabbing';
+      }
+      this.draw();
+      return;
+    }
+
+    // Empty grid: create a note at the active octave and let the pointer drag it.
+    const slot = yToPitchSlot(p.y);
+    const midi = midiForSlot(slot, this.host.getActiveOctave());
+    const note: NoteSpan = {
+      id: makeNoteId(),
+      midi,
+      x: Math.max(CONTENT_X, p.x),
+      width: DEFAULT_NOTE_WIDTH,
+      accidental: this.host.getActiveAccidental(),
+      hand: this.host.getActiveHand(),
+    };
+
+    this.host.beginEdit();
+    line.notes.push(note);
+    this.setSelection(note.id);
+    this.canvas.setPointerCapture(e.pointerId);
+    playNote(midi);
+    this.gesture = { kind: 'move', noteId: note.id, grabOffsetX: 0, changed: true };
+    this.canvas.style.cursor = 'grabbing';
+    this.commit();
+  };
+
+  private readonly handlePointerMove = (e: PointerEvent): void => {
+    this.ctrlHeld = e.ctrlKey || e.metaKey;
+    const p = this.localPoint(e);
+    this.pointer = p;
+
+    if (this.gesture) {
+      this.applyGesture(p);
+      return;
+    }
+
+    const line = this.host.getLine();
+    const hit = this.hitTest(p, line, this.computeLayout(line));
+    this.canvas.style.cursor = cursorFor(hit, p);
+    this.draw();
+  };
+
+  private readonly handlePointerUp = (e: PointerEvent): void => {
+    if (this.canvas.hasPointerCapture(e.pointerId)) {
+      this.canvas.releasePointerCapture(e.pointerId);
+    }
+    if (!this.gesture) return;
+    this.endGesture();
+    this.canvas.style.cursor = '';
+    this.draw();
+  };
+
+  private readonly handlePointerLeave = (): void => {
+    if (this.gesture) return;
+    this.pointer = null;
+    this.canvas.style.cursor = '';
+    this.draw();
+  };
+
+  /** Applies the drag offset of the active gesture to the live line. */
+  private applyGesture(p: Point): void {
+    const g = this.gesture;
+    if (!g) return;
+    const line = this.host.getLine();
+    const note = line.notes.find((n) => n.id === g.noteId);
+    if (!note) {
+      this.endGesture();
+      this.draw();
+      return;
+    }
+
+    if (g.kind === 'move') {
+      // §7: move freely in X (min CONTENT_X); snap in Y, keeping the octave.
+      const nextX = Math.max(CONTENT_X, p.x - g.grabOffsetX);
+      const nextMidi = withPitchClass(note.midi, yToPitchSlot(p.y).pitchClass);
+      if (nextX !== note.x || nextMidi !== note.midi) g.changed = true;
+      note.x = nextX;
+      if (nextMidi !== note.midi) {
+        note.midi = nextMidi;
+        playNote(nextMidi);
+      }
+    } else {
+      const dx = p.x - g.startX;
+      if (dx !== 0) g.changed = true;
+
+      if (g.stretch) {
+        // §6.3 Ctrl-resize: note width and the lyric gap at the anchor move together,
+        // and every downstream note shifts by the same applied delta.
+        const r = computeStretchResize(g.stretch, dx);
+        note.width = r.width;
+        if (r.stretchIndex >= 0) {
+          if (r.stretch === null) {
+            delete line.stretches[r.stretchIndex];
+          } else {
+            line.stretches[r.stretchIndex] = r.stretch;
+          }
+        }
+        for (const other of line.notes) {
+          const nextX = r.downstreamX[other.id];
+          if (nextX !== undefined) other.x = nextX;
+        }
+      } else {
+        note.width = normalResizeWidth(g.startWidth, dx);
+      }
+    }
+
+    this.commit();
+  }
+
+  // ---- Wheel ----------------------------------------------------------------
+
+  /** Wheel over a note changes its octave by ±1 and prevents page scroll. */
+  private readonly handleWheel = (e: WheelEvent): void => {
+    if (this.gesture !== null) return;
+    const p = this.localPoint(e);
+    const line = this.host.getLine();
+    const hit = this.hitTest(p, line, this.computeLayout(line));
+    if (hit.kind === 'empty') return;
+
+    const note = line.notes.find((n) => n.id === hit.noteId);
+    if (!note) return;
+    e.preventDefault();
+    if (e.deltaY === 0) return;
+
+    if (this.wheel && this.wheel.noteId !== note.id) this.finishWheel();
+    const session = this.wheel ?? this.startWheel(note.id);
+
+    const next = shiftOctave(note.midi, e.deltaY < 0 ? 1 : -1);
+    if (next !== note.midi) {
+      note.midi = next;
+      session.changed = true;
+      playNote(next);
+      this.commit();
+    }
+
+    if (session.timer !== undefined) clearTimeout(session.timer);
+    session.timer = setTimeout(() => this.finishWheel(), WHEEL_SESSION_MS);
+  };
+
+  // ---- Keyboard ---------------------------------------------------------------
+
+  private shiftSelectedOctave(delta: number): boolean {
+    const note = this.selectedNote();
+    if (!note) return false;
+    const next = shiftOctave(note.midi, delta);
+    if (next !== note.midi) {
+      this.beginAction();
+      note.midi = next;
+      playNote(next);
+      this.host.endEdit(true);
+      this.commit();
+    }
+    return true;
+  }
+
+  private toggleSelectedAccidental(): boolean {
+    const note = this.selectedNote();
+    if (!note || !isBlackKey(note.midi)) return false;
+    this.beginAction();
+    note.accidental = note.accidental === 'sharp' ? 'flat' : 'sharp';
+    this.host.endEdit(true);
+    this.commit();
+    return true;
+  }
+
+  private toggleSelectedHand(): boolean {
+    const note = this.selectedNote();
+    if (!note) return false;
+    this.beginAction();
+    note.hand = note.hand === 'RH' ? 'LH' : 'RH';
+    this.host.endEdit(true);
+    this.commit();
+    return true;
+  }
+
+  private readonly handleWindowKeyDown = (e: KeyboardEvent): void => {
+    this.syncCtrl(e);
+    if (selectionOwner !== this) return;
+    if (this.handleKeyDown(e)) e.preventDefault();
+  };
+
+  private readonly handleWindowKeyUp = (e: KeyboardEvent): void => {
+    this.syncCtrl(e);
+  };
+
+  private readonly handleWindowBlur = (): void => {
+    if (!this.ctrlHeld) return;
+    this.ctrlHeld = false;
+    this.draw();
+  };
+
+  private syncCtrl(e: KeyboardEvent): void {
+    const held = e.ctrlKey || e.metaKey;
+    if (held === this.ctrlHeld) return;
+    this.ctrlHeld = held;
+    this.draw();
+  }
+}

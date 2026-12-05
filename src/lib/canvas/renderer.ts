@@ -1,0 +1,435 @@
+// Keyline — HiDPI Canvas 2D renderer for one lyric-line sheet (SPEC.md §3, §6.1, §6.3, §6.4, §7).
+// Pure painting: the controller supplies geometry and interaction state; this file draws only.
+
+import {
+  CANVAS_HEIGHT,
+  DEFAULT_NOTE_WIDTH,
+  DIVIDER_HEIGHT,
+  GUTTER_W,
+  LYRIC_FONT,
+  LYRIC_STRIP_HEIGHT,
+  LYRIC_STRIP_Y,
+  stretchDotXs,
+  subLaneRect,
+} from '../layout';
+import {
+  GRID_HEIGHT,
+  ROW_COUNT,
+  ROW_HEIGHT,
+  SHARP_AFTER_ROWS,
+  clamp,
+  isBlackKey,
+  midiLabel,
+  pitchClassFromMidi,
+  slotForPitchClass,
+} from '../music';
+import type { CharLayout, Hand, NoteSpan, SubLaneAssignment } from '../types';
+
+// ---- Palette (§3 colour tokens) -------------------------------------------
+
+export interface Palette {
+  bgSurface: string;
+  bgSubtle: string;
+  inkPrimary: string;
+  inkMuted: string;
+  gridLine: string;
+  accent: string;
+  noteWhiteRh: string;
+  noteWhiteLh: string;
+  noteBlackRh: string;
+  noteBlackLh: string;
+}
+
+/** Values from SPEC.md §3, used when a CSS custom property is not defined. */
+export const DEFAULT_PALETTE: Palette = {
+  bgSurface: '#FFFDF9',
+  bgSubtle: '#EDEAE2',
+  inkPrimary: '#1F1E1C',
+  inkMuted: '#7C776E',
+  gridLine: '#E2DDD3',
+  accent: '#D97757',
+  noteWhiteRh: '#FFFDF9',
+  noteWhiteLh: '#E9E4D8',
+  noteBlackRh: '#2B2A27',
+  noteBlackLh: '#57534E',
+};
+
+const PALETTE_TOKENS: Record<keyof Palette, string> = {
+  bgSurface: '--bg-surface',
+  bgSubtle: '--bg-subtle',
+  inkPrimary: '--ink-primary',
+  inkMuted: '--ink-muted',
+  gridLine: '--grid-line',
+  accent: '--accent',
+  noteWhiteRh: '--note-white-rh',
+  noteWhiteLh: '--note-white-lh',
+  noteBlackRh: '--note-black-rh',
+  noteBlackLh: '--note-black-lh',
+};
+
+/**
+ * Resolves the colour tokens from the CSS custom properties in effect at `source`,
+ * falling back to the SPEC §3 values for any token that is not defined.
+ */
+export function readPalette(source: Element): Palette {
+  const style = getComputedStyle(source);
+  const out: Palette = { ...DEFAULT_PALETTE };
+  for (const key of Object.keys(PALETTE_TOKENS) as (keyof Palette)[]) {
+    const value = style.getPropertyValue(PALETTE_TOKENS[key]).trim();
+    if (value !== '') out[key] = value;
+  }
+  return out;
+}
+
+// ---- Constants --------------------------------------------------------------
+
+export const STRETCH_BADGE_TEXT = 'STRETCH LYRIC';
+
+const ROW_NAMES: readonly string[] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+const NOTE_RADIUS = 4;
+const NOTE_HARD_SHADOW = 2;
+const NOTE_BORDER_WIDTH = 1.5;
+const SELECTION_GAP = 3;
+const SELECTION_WIDTH = 2;
+const TICK_LENGTH = 7;
+const PLAYHEAD_WIDTH = 2;
+const GHOST_ALPHA = 0.45;
+const GHOST_LABEL_ALPHA = 0.85;
+const DOT_CHAR = '·';
+const MIN_LABEL_HEIGHT = 10;
+const MIN_LABEL_WIDTH = 26;
+const LABEL_PADDING_X = 5;
+
+const GUTTER_FONT = "600 11px 'JetBrains Mono', ui-monospace, monospace";
+const NOTE_LABEL_FONT = "600 10px 'JetBrains Mono', ui-monospace, monospace";
+const BADGE_FONT = "600 9px 'JetBrains Mono', ui-monospace, monospace";
+
+// ---- Public model -----------------------------------------------------------
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface BlockRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Translucent preview of the note a click would create (§7 hover). */
+export interface GhostPreview {
+  /** Left edge in px. */
+  x: number;
+  /** Vertical centre of the target slot. */
+  centerY: number;
+  isBlack: boolean;
+  hand: Hand;
+  /** Prospective label, e.g. `F#4`. */
+  label: string;
+}
+
+export interface SheetRenderModel {
+  /** CSS width of the canvas in px. */
+  cssWidth: number;
+  notes: readonly NoteSpan[];
+  charLayout: readonly CharLayout[];
+  subLanes: ReadonlyMap<string, SubLaneAssignment>;
+  selectedId: string | null;
+  ghost: GhostPreview | null;
+  /** Cursor position for the "STRETCH LYRIC" badge, or null when hidden. */
+  stretchBadge: Point | null;
+  /** Playhead X in sheet content coordinates, or null when not playing. */
+  playheadX: number | null;
+  palette: Palette;
+}
+
+// ---- Geometry shared with the controller -----------------------------------
+
+/**
+ * Rectangle of a note block: x/w from the note, y/h from its row band or
+ * overlap sub-lane (§6.1 slot centre, §6.4 stacking).
+ */
+export function noteBlockRect(
+  note: Pick<NoteSpan, 'midi' | 'x' | 'width'>,
+  sub: SubLaneAssignment | undefined,
+): BlockRect {
+  const slot = slotForPitchClass(pitchClassFromMidi(note.midi));
+  const lane = subLaneRect(slot.centerY, sub?.subLane ?? 0, sub?.subLaneCount ?? 1);
+  return { x: note.x, y: lane.y, w: note.width, h: lane.h };
+}
+
+// ---- HiDPI sizing -----------------------------------------------------------
+
+/**
+ * Sizes the canvas backing store to `cssWidth × cssHeight` CSS px times
+ * devicePixelRatio, and sets the transform so drawing uses CSS px.
+ * Assigning canvas.width clears the bitmap, so it is only done when it changes.
+ */
+export function fitCanvas(canvas: HTMLCanvasElement, cssWidth: number, cssHeight: number): CanvasRenderingContext2D {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Keyline: 2D canvas context is unavailable');
+
+  const width = Math.max(1, cssWidth);
+  const height = Math.max(1, cssHeight);
+  const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  const pixelWidth = Math.max(1, Math.round(width * dpr));
+  const pixelHeight = Math.max(1, Math.round(height * dpr));
+
+  if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+  if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+
+  ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+  return ctx;
+}
+
+// ---- Drawing ----------------------------------------------------------------
+
+/** Paints the full sheet for `model` into a context prepared by fitCanvas. */
+export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const w = model.cssWidth;
+  const p = model.palette;
+
+  ctx.save();
+  ctx.clearRect(0, 0, w, CANVAS_HEIGHT);
+  ctx.fillStyle = p.bgSurface;
+  ctx.fillRect(0, 0, w, CANVAS_HEIGHT);
+
+  drawRowZebra(ctx, w, p);
+  drawGridLines(ctx, w, p);
+  drawGutter(ctx, p);
+  drawDivider(ctx, w, p);
+  drawLyricStrip(ctx, model);
+  drawNotes(ctx, model);
+  drawGhost(ctx, model);
+  drawPlayhead(ctx, model);
+  drawStretchBadge(ctx, model);
+
+  ctx.restore();
+}
+
+function drawRowZebra(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
+  ctx.fillStyle = p.bgSubtle;
+  for (let row = 0; row < ROW_COUNT; row++) {
+    if (row % 2 === 1) {
+      ctx.fillRect(0, row * ROW_HEIGHT, width, ROW_HEIGHT);
+    }
+  }
+}
+
+function drawGridLines(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
+  ctx.strokeStyle = p.gridLine;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let row = 1; row < ROW_COUNT; row++) {
+    const y = row * ROW_HEIGHT + 0.5;
+    ctx.moveTo(GUTTER_W, y);
+    ctx.lineTo(width, y);
+  }
+  ctx.stroke();
+}
+
+/** Gutter: row labels C..B, black-key border ticks, and the gutter separator. */
+function drawGutter(ctx: CanvasRenderingContext2D, p: Palette): void {
+  ctx.strokeStyle = p.gridLine;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(GUTTER_W + 0.5, 0);
+  ctx.lineTo(GUTTER_W + 0.5, GRID_HEIGHT);
+  ctx.stroke();
+
+  ctx.font = GUTTER_FONT;
+  ctx.fillStyle = p.inkPrimary;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let row = 0; row < ROW_COUNT; row++) {
+    ctx.fillText(ROW_NAMES[row], GUTTER_W / 2, row * ROW_HEIGHT + ROW_HEIGHT / 2);
+  }
+
+  ctx.strokeStyle = p.inkPrimary;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const row of SHARP_AFTER_ROWS) {
+    const y = (row + 1) * ROW_HEIGHT + 0.5;
+    ctx.moveTo(GUTTER_W - TICK_LENGTH, y);
+    ctx.lineTo(GUTTER_W, y);
+  }
+  ctx.stroke();
+}
+
+function drawDivider(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
+  ctx.fillStyle = p.inkPrimary;
+  ctx.fillRect(0, LYRIC_STRIP_Y - DIVIDER_HEIGHT / 2, width, DIVIDER_HEIGHT);
+}
+
+/** Lyric characters at their layout x, with centred `·` dots across stretched gaps. */
+function drawLyricStrip(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const p = model.palette;
+  const midY = LYRIC_STRIP_Y + LYRIC_STRIP_HEIGHT / 2;
+
+  ctx.font = LYRIC_FONT;
+  ctx.textBaseline = 'middle';
+
+  for (const entry of model.charLayout) {
+    ctx.textAlign = 'left';
+    ctx.fillStyle = p.inkPrimary;
+    ctx.fillText(entry.char, entry.x, midY);
+
+    const dots = stretchDotXs(entry);
+    if (dots.length > 0) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = p.inkMuted;
+      for (const dx of dots) {
+        ctx.fillText(DOT_CHAR, dx, midY);
+      }
+    }
+  }
+}
+
+function noteFill(p: Palette, isBlack: boolean, hand: Hand): string {
+  if (isBlack) return hand === 'RH' ? p.noteBlackRh : p.noteBlackLh;
+  return hand === 'RH' ? p.noteWhiteRh : p.noteWhiteLh;
+}
+
+function labelInk(p: Palette, isBlack: boolean): string {
+  return isBlack ? p.bgSurface : p.inkPrimary;
+}
+
+function drawNotes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const p = model.palette;
+  let selected: { note: NoteSpan; rect: BlockRect } | null = null;
+
+  for (const note of model.notes) {
+    const rect = noteBlockRect(note, model.subLanes.get(note.id));
+    const isBlack = isBlackKey(note.midi);
+
+    // Hard offset shadow (2px 2px 0px ink), then the block with a 1.5px ink border.
+    roundRectPath(ctx, rect.x + NOTE_HARD_SHADOW, rect.y + NOTE_HARD_SHADOW, rect.w, rect.h, NOTE_RADIUS);
+    ctx.fillStyle = p.inkPrimary;
+    ctx.fill();
+
+    roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, NOTE_RADIUS);
+    ctx.fillStyle = noteFill(p, isBlack, note.hand);
+    ctx.fill();
+    ctx.lineWidth = NOTE_BORDER_WIDTH;
+    ctx.strokeStyle = p.inkPrimary;
+    ctx.stroke();
+
+    drawNoteLabel(ctx, p, note, rect, isBlack);
+
+    if (note.id === model.selectedId) {
+      selected = { note, rect };
+    }
+  }
+
+  if (selected) {
+    const r = selected.rect;
+    const g = SELECTION_GAP;
+    roundRectPath(ctx, r.x - g, r.y - g, r.w + 2 * g, r.h + 2 * g, NOTE_RADIUS + 2);
+    ctx.lineWidth = SELECTION_WIDTH;
+    ctx.strokeStyle = p.accent;
+    ctx.stroke();
+  }
+}
+
+function drawNoteLabel(
+  ctx: CanvasRenderingContext2D,
+  p: Palette,
+  note: NoteSpan,
+  rect: BlockRect,
+  isBlack: boolean,
+): void {
+  if (rect.h < MIN_LABEL_HEIGHT || rect.w < MIN_LABEL_WIDTH) return;
+
+  const text = midiLabel(note.midi, note.accidental);
+  ctx.font = NOTE_LABEL_FONT;
+  if (ctx.measureText(text).width > rect.w - LABEL_PADDING_X * 2) return;
+
+  ctx.fillStyle = labelInk(p, isBlack);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, rect.x + LABEL_PADDING_X, rect.y + rect.h / 2);
+}
+
+function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const g = model.ghost;
+  if (!g) return;
+  const p = model.palette;
+  const band = subLaneRect(g.centerY, 0, 1);
+
+  ctx.save();
+  ctx.globalAlpha = GHOST_ALPHA;
+  roundRectPath(ctx, g.x, band.y, DEFAULT_NOTE_WIDTH, band.h, NOTE_RADIUS);
+  ctx.fillStyle = noteFill(p, g.isBlack, g.hand);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = p.inkMuted;
+  roundRectPath(ctx, g.x, band.y, DEFAULT_NOTE_WIDTH, band.h, NOTE_RADIUS);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.save();
+  ctx.globalAlpha = GHOST_LABEL_ALPHA;
+  ctx.font = NOTE_LABEL_FONT;
+  ctx.fillStyle = labelInk(p, g.isBlack);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(g.label, g.x + LABEL_PADDING_X, band.y + band.h / 2);
+  ctx.restore();
+}
+
+function drawPlayhead(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  if (model.playheadX === null) return;
+  ctx.fillStyle = model.palette.accent;
+  ctx.fillRect(model.playheadX - PLAYHEAD_WIDTH / 2, 0, PLAYHEAD_WIDTH, CANVAS_HEIGHT);
+}
+
+function drawStretchBadge(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const b = model.stretchBadge;
+  if (!b) return;
+  const p = model.palette;
+
+  ctx.font = BADGE_FONT;
+  const height = 18;
+  const width = ctx.measureText(STRETCH_BADGE_TEXT).width + 16;
+  const x = clamp(b.x + 12, 2, Math.max(2, model.cssWidth - width - 2));
+  const y = clamp(b.y - 26, 2, Math.max(2, CANVAS_HEIGHT - height - 2));
+
+  roundRectPath(ctx, x, y, width, height, height / 2);
+  ctx.fillStyle = p.bgSurface;
+  ctx.fill();
+  ctx.lineWidth = NOTE_BORDER_WIDTH;
+  ctx.strokeStyle = p.inkPrimary;
+  ctx.stroke();
+
+  ctx.fillStyle = p.inkPrimary;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(STRETCH_BADGE_TEXT, x + width / 2, y + height / 2 + 0.5);
+}
+
+/** Rounded-rectangle path built with arcTo, so it works in every canvas implementation. */
+export function roundRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
