@@ -127,6 +127,9 @@ const NOTE_HARD_SHADOW = 2;
 const NOTE_BORDER_WIDTH = 1.5;
 const SELECTION_GAP = 3;
 const SELECTION_WIDTH = 2;
+/** Lyric word highlight: half its height and its side padding, in px. */
+const LYRIC_FOCUS_HALF_H = 13;
+const LYRIC_FOCUS_PAD = 3;
 /** Fill opacity of a selected note that is not the active one. */
 const SELECTED_TINT_ALPHA = 0.22;
 const TICK_LENGTH = 7;
@@ -201,6 +204,15 @@ export interface MarqueeRect {
   h: number;
 }
 
+/** A lyric word under the pointer or being dragged, drawn as a highlight in the lyric strip. */
+export interface LyricFocus {
+  x: number;
+  right: number;
+  dragging: boolean;
+  /** Note start x the dragged word snapped to: a guide line down from the grid, or null. */
+  guideX: number | null;
+}
+
 export interface SheetRenderModel {
   /** CSS width of the canvas in px. */
   cssWidth: number;
@@ -215,6 +227,8 @@ export interface SheetRenderModel {
   activeId: string | null;
   /** Rectangle of a shift-drag selection in progress, or null. */
   marquee: MarqueeRect | null;
+  /** Lyric word under the pointer or being dragged, or null. */
+  lyricFocus: LyricFocus | null;
   ghost: GhostPreview | null;
   /** Cursor position for the "STRETCH LYRIC" badge, or null when hidden. */
   stretchBadge: Point | null;
@@ -288,6 +302,7 @@ export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   drawGridLines(ctx, w, p, model.vLayout);
   drawGutter(ctx, p, model.vLayout);
   drawDivider(ctx, w, p, model.vLayout);
+  drawLyricFocus(ctx, model);
   drawLyricStrip(ctx, model);
   drawChordLabels(ctx, model);
   drawNotes(ctx, model);
@@ -421,6 +436,41 @@ function drawGutter(ctx: CanvasRenderingContext2D, p: Palette, vLayout: Vertical
 function drawDivider(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
   ctx.fillStyle = p.inkPrimary;
   ctx.fillRect(0, vLayout.lyricStripY - DIVIDER_HEIGHT / 2, width, DIVIDER_HEIGHT);
+}
+
+/**
+ * Behind the lyric text: a soft box under a draggable word on hover, a stronger box and underline
+ * while it is dragged, and a dashed guide from the grid down to the word when it snaps to a note.
+ */
+function drawLyricFocus(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const f = model.lyricFocus;
+  if (!f) return;
+  const p = model.palette;
+  const midY = model.vLayout.lyricStripY + LYRIC_STRIP_HEIGHT / 2;
+  const top = midY - LYRIC_FOCUS_HALF_H;
+
+  ctx.save();
+  if (f.guideX !== null) {
+    ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = p.accent;
+    ctx.beginPath();
+    ctx.moveTo(f.guideX, HEADER_BAND_H);
+    ctx.lineTo(f.guideX, top);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  roundRectPath(ctx, f.x - LYRIC_FOCUS_PAD, top, f.right - f.x + 2 * LYRIC_FOCUS_PAD, 2 * LYRIC_FOCUS_HALF_H, 4);
+  ctx.globalAlpha = f.dragging ? 0.22 : 0.1;
+  ctx.fillStyle = p.accent;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  if (f.dragging) {
+    ctx.fillStyle = p.accent;
+    ctx.fillRect(f.x, midY + LYRIC_FOCUS_HALF_H - 2, f.right - f.x, 2);
+  }
+  ctx.restore();
 }
 
 /** Lyric characters at their layout x, with centred `·` dots across stretched gaps. */

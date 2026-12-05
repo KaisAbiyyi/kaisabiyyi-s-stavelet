@@ -77,7 +77,7 @@
   </main>
 
   <footer class="legend mono">
-    Click: Add · Drag Edge: Resize · Ctrl + Edge: Stretch Lyric · Scroll on Note: Octave · A: #/b · H: Hand · Space: Play · Ctrl+Z: Undo
+    Click: Add · Drag Edge: Resize · Ctrl + Edge: Stretch Lyric · Drag Lyric Word: Move (Shift: with the rest) · Scroll on Note: Octave · A: #/b · H: Hand · Space: Play · Ctrl+Z: Undo
   </footer>
 </div>
 

@@ -84,12 +84,18 @@ export function createLyricMeasurer(ctx: CanvasRenderingContext2D): TextMeasurer
 }
 
 /**
+ * Stretch key of the gap before the first character: how far the whole lyric starts right of
+ * CONTENT_X (a pickup, or a first word that begins under a later note).
+ */
+export const LEAD_GAP_KEY = -1;
+
+/**
  * Builds the per-character layout of a line:
- *   x_0 = CONTENT_X,  x_{i+1} = x_i + width_i + (stretches[i] ?? 0)
+ *   x_0 = CONTENT_X + (stretches[LEAD_GAP_KEY] ?? 0),  x_{i+1} = x_i + width_i + (stretches[i] ?? 0)
  */
 export function buildCharLayout(line: Pick<SheetLine, 'text' | 'stretches'>, measure: TextMeasurer): CharLayout[] {
   const out: CharLayout[] = [];
-  let x = CONTENT_X;
+  let x = CONTENT_X + (line.stretches[LEAD_GAP_KEY] ?? 0);
   for (let i = 0; i < line.text.length; i++) {
     const char = line.text.charAt(i);
     const width = measure(char);
@@ -211,6 +217,11 @@ export function remapStretches(
   const out: Record<number, number> = {};
   for (const [keyText, px] of Object.entries(oldStretches)) {
     const key = Number(keyText);
+    // The lead gap belongs to the line, not to a word: it stays while there is any lyric.
+    if (key === LEAD_GAP_KEY) {
+      if (px > 0 && newText.length > 0) out[LEAD_GAP_KEY] = px;
+      continue;
+    }
     if (!Number.isInteger(key) || key < 0 || key >= oldText.length || !(px > 0)) continue;
 
     // The owning word starts at or before the gap's character (a gap can sit on the space after a word).
@@ -230,6 +241,124 @@ export function remapStretches(
     out[newKey] = (out[newKey] ?? 0) + px;
   }
   return out;
+}
+
+// ---- Lyric segments: drag a word, align to notes ----------------------------
+
+/** A word or a hyphen-split syllable of the lyric, as character indices [start, end). */
+export interface LyricSegment {
+  start: number;
+  end: number;
+}
+
+/**
+ * Splits a lyric into the pieces that align to notes: words, and syllables written with a hyphen
+ * ("Twin-kle" is "Twin-" and "kle"). The hyphen stays with the syllable before it, as in sheet music.
+ */
+export function lyricSegments(text: string): LyricSegment[] {
+  const out: LyricSegment[] = [];
+  const re = /[^\s-]*-+|[^\s-]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) out.push({ start: match.index, end: match.index + match[0].length });
+  return out;
+}
+
+/** The stretch key of the gap just before a segment: the character before it, or LEAD_GAP_KEY. */
+export function gapKeyBefore(segment: LyricSegment): number {
+  return segment.start > 0 ? segment.start - 1 : LEAD_GAP_KEY;
+}
+
+/** Left and right x of a segment in a laid-out line. */
+export function segmentSpan(segment: LyricSegment, charLayout: readonly CharLayout[]): { x: number; right: number } {
+  const first = charLayout[segment.start];
+  const last = charLayout[segment.end - 1];
+  return { x: first.x, right: last.x + last.width };
+}
+
+/** Distinct note start x positions, left to right (chord notes share one). */
+export function noteOnsets(notes: readonly Pick<NoteSpan, 'x'>[]): number[] {
+  const xs = notes.map((n) => n.x).sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const x of xs) {
+    if (out.length === 0 || x - out[out.length - 1] > 2) out.push(x);
+  }
+  return out;
+}
+
+/** Where the lyric follows: the right-hand (melody) notes when the line has any, otherwise every note. */
+export function melodyOnsets(notes: readonly Pick<NoteSpan, 'x' | 'hand'>[]): number[] {
+  const rh = notes.filter((n) => n.hand === 'RH');
+  return noteOnsets(rh.length > 0 ? rh : notes);
+}
+
+/**
+ * Stretches that start each segment, left to right, at the next target it can reach. Gaps never go
+ * negative, so a target that lies under an earlier word (a passing note, an ornament) is skipped,
+ * not forced. Segments past the last target keep natural spacing.
+ */
+export function alignSegmentsToTargets(
+  text: string,
+  targets: readonly number[],
+  measure: TextMeasurer,
+): Record<number, number> {
+  const segments = lyricSegments(text);
+  const stretches: Record<number, number> = {};
+  let x = CONTENT_X;
+  let next = 0;
+  let t = 0;
+  for (let i = 0; i < text.length; i++) {
+    const segment = segments[next];
+    if (segment && segment.start === i) {
+      while (t < targets.length && targets[t] < x - STRETCH_CLEAR_THRESHOLD) t++;
+      if (t < targets.length) {
+        const gap = targets[t] - x;
+        if (gap > STRETCH_CLEAR_THRESHOLD) {
+          stretches[gapKeyBefore(segment)] = gap;
+          x += gap;
+        }
+        t++;
+      }
+      next++;
+    }
+    x += measure(text.charAt(i));
+  }
+  return stretches;
+}
+
+/** Snapshot of a lyric drag: the gap before the dragged segment and the gap after it. */
+export interface LyricDragStart {
+  /** Stretch key of the gap before the segment (LEAD_GAP_KEY for the first one). */
+  gapKey: number;
+  initialGap: number;
+  /** Segment left x at drag start. */
+  startX: number;
+  /** Stretch key of the gap before the next segment, or null when the segment is the last. */
+  nextKey: number | null;
+  nextInitial: number;
+}
+
+/**
+ * New gaps for a lyric drag that puts the segment's left edge at `targetX`:
+ *   - the gap before it is never negative, so a word cannot pass the one before it;
+ *   - alone (default), the next word stays put: the gap after shrinks, and only when it is used up
+ *     does the dragged word push the rest along;
+ *   - together, the rest of the line moves with the word.
+ */
+export function computeLyricDrag(
+  start: LyricDragStart,
+  targetX: number,
+  together: boolean,
+): { gap: number; nextGap: number | null } {
+  const gap = Math.max(0, start.initialGap + (targetX - start.startX));
+  if (start.nextKey === null) return { gap, nextGap: null };
+  if (together) return { gap, nextGap: start.nextInitial };
+  return { gap, nextGap: Math.max(0, start.nextInitial - (gap - start.initialGap)) };
+}
+
+/** Writes a gap, removing the key when it is at or below STRETCH_CLEAR_THRESHOLD. */
+export function setGap(stretches: Record<number, number>, key: number, px: number): void {
+  if (px <= STRETCH_CLEAR_THRESHOLD) delete stretches[key];
+  else stretches[key] = px;
 }
 
 // ---- Resize hit testing and math (§6.3) ------------------------------------
@@ -360,8 +489,10 @@ export function computeStretchResize(start: StretchResizeStart, dx: number): Res
 }
 
 /**
- * Deletes a note. If it owned a lyric stretch that no remaining note shares, that stretch is
- * removed and downstream notes move left by the same amount, so the lyric snaps back (SPEC-v3 §4.2).
+ * Deletes a note. If it owned a lyric stretch (one it pushed open with Ctrl+Resize, kept in
+ * note.stretchAnchor) that no remaining note shares, that stretch is removed and downstream notes
+ * move left by the same amount, so the lyric snaps back (SPEC-v3 §4.2). Gaps made by dragging or
+ * aligning the lyric belong to no note, so deleting a note never moves the lyric or other notes.
  * Mutates `line` in place. Returns false when no note has that id.
  */
 export function removeNoteWithStretchCleanup(line: SheetLine, noteId: string, measure: TextMeasurer): boolean {
@@ -373,16 +504,8 @@ export function removeNoteWithStretchCleanup(line: SheetLine, noteId: string, me
   const charLayout = buildCharLayout(line, measure);
   line.notes.splice(index, 1);
 
-  let anchorIdx = -1;
   const stored = target.stretchAnchor;
-  if (stored !== undefined && stored >= 0 && stored < line.text.length) {
-    anchorIdx = stored;
-  } else {
-    for (let i = 0; i < charLayout.length; i++) {
-      const x = charLayout[i].x;
-      if (x >= target.x - 2 && x <= target.x + target.width + 2 && (line.stretches[i] ?? 0) > 0) anchorIdx = i;
-    }
-  }
+  const anchorIdx = stored !== undefined && stored >= 0 && stored < line.text.length ? stored : -1;
   if (anchorIdx < 0) return true;
 
   const stillClaimed = line.notes.some((n) => n.stretchAnchor === anchorIdx);

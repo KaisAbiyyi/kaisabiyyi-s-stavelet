@@ -4,9 +4,12 @@ import {
   CONTENT_X,
   DEFAULT_NOTE_WIDTH,
   DOWNSTREAM_TOLERANCE,
+  LEAD_GAP_KEY,
   MIN_NOTE_WIDTH,
+  alignSegmentsToTargets,
   buildCharLayout,
   createLyricMeasurer,
+  melodyOnsets,
   remapStretches,
   removeNoteWithStretchCleanup,
 } from './layout';
@@ -122,6 +125,16 @@ function parseNote(raw: unknown): NoteSpan | null {
   return note;
 }
 
+/** True when two stretch maps hold the same gaps (to 0.01px), whatever their key order. */
+function sameStretches(a: Readonly<Record<number, number>>, b: Readonly<Record<number, number>>): boolean {
+  const keysA = Object.keys(a);
+  if (keysA.length !== Object.keys(b).length) return false;
+  return keysA.every((k) => {
+    const other = b[Number(k)];
+    return other !== undefined && Math.abs(other - a[Number(k)]) < 0.01;
+  });
+}
+
 function parseLine(raw: unknown): SheetLine | null {
   if (!isRecord(raw)) return null;
   const { id, text, stretches, notes } = raw;
@@ -131,7 +144,8 @@ function parseLine(raw: unknown): SheetLine | null {
   if (isRecord(stretches)) {
     for (const [key, value] of Object.entries(stretches)) {
       const index = Number(key);
-      if (Number.isInteger(index) && index >= 0 && index < text.length && isFiniteNumber(value) && value > 0) {
+      const validIndex = index === LEAD_GAP_KEY ? text.length > 0 : Number.isInteger(index) && index >= 0 && index < text.length;
+      if (validIndex && isFiniteNumber(value) && value > 0) {
         cleanStretches[index] = value;
       }
     }
@@ -429,9 +443,10 @@ class SongStore {
   }
 
   /**
-   * Clears every lyric stretch on a line and moves the notes after each gap back by that gap's
-   * width, so the notes line up with the lyric again. Notes lose their stretch ownership. One
-   * undo step. Returns false when the line has no stretches.
+   * Clears every lyric stretch on a line. A gap a note pushed open with Ctrl+Resize also moves the
+   * notes after it back by its width, so they line up with the lyric again; gaps made by dragging
+   * or aligning the lyric moved no notes, so they only close. Notes lose their stretch ownership.
+   * One undo step. Returns false when the line has no stretches.
    */
   resetLineStretches(lineId: string): boolean {
     const line = this.findLine(lineId);
@@ -443,16 +458,35 @@ class SongStore {
 
     this.beginEdit();
     const measure = this.measureText();
+    const owned = new Set(line.notes.map((n) => n.stretchAnchor).filter((a): a is number => a !== undefined));
     for (const anchor of anchors) {
       const removedPx = line.stretches[anchor] ?? 0;
       const entry = buildCharLayout(line, measure)[anchor];
       delete line.stretches[anchor];
-      if (!entry || removedPx <= 0) continue;
+      if (!entry || removedPx <= 0 || !owned.has(anchor)) continue;
       const cutoffX = entry.x + entry.width;
       for (const note of line.notes) {
         if (note.x >= cutoffX - DOWNSTREAM_TOLERANCE) note.x = Math.max(CONTENT_X, note.x - removedPx);
       }
     }
+    for (const note of line.notes) delete note.stretchAnchor;
+    this.endEdit(true);
+    return true;
+  }
+
+  /**
+   * Starts each word (or hyphen syllable) of the line's lyric at the next melody note, left to
+   * right. Notes do not move: every gap is recomputed from the note positions, and no note owns a
+   * gap afterwards. One undo step. Returns false when nothing changes.
+   */
+  alignLyricToNotes(lineId: string): boolean {
+    const line = this.findLine(lineId);
+    if (!line || line.text.trim() === '' || line.notes.length === 0) return false;
+    const next = alignSegmentsToTargets(line.text, melodyOnsets(line.notes), this.measureText());
+    if (sameStretches(next, line.stretches)) return false;
+
+    this.beginEdit();
+    line.stretches = next;
     for (const note of line.notes) delete note.stretchAnchor;
     this.endEdit(true);
     return true;

@@ -1,7 +1,14 @@
 // Keyline — guitar tab to piano conversion: tunings, shorthand notation, ASCII tab parsing (SPEC-v2 B.1).
 // Pure module: no DOM or Svelte imports.
 
-import { STRETCH_CLEAR_THRESHOLD, CONTENT_X, DEFAULT_NOTE_WIDTH, MIN_NOTE_WIDTH, type TextMeasurer } from './layout';
+import {
+  STRETCH_CLEAR_THRESHOLD,
+  CONTENT_X,
+  DEFAULT_NOTE_WIDTH,
+  LEAD_GAP_KEY,
+  MIN_NOTE_WIDTH,
+  type TextMeasurer,
+} from './layout';
 import { clamp, clampMidi, midiLabel, pitchClassFromMidi } from './music';
 import { applyAutoHands } from './ergonomics';
 import { detectChord } from './chords';
@@ -518,13 +525,10 @@ export function alignLyricWords(words: readonly LyricWord[], measure: TextMeasur
       if (start.x < x - STRETCH_CLEAR_THRESHOLD) {
         misaligned++;
       } else if (start.x - x > STRETCH_CLEAR_THRESHOLD) {
-        if (i > 0) {
-          const gap = start.x - x;
-          stretches[i - 1] = (stretches[i - 1] ?? 0) + gap;
-          x = start.x;
-        } else {
-          misaligned++;
-        }
+        // The first word's gap is the line's lead gap (LEAD_GAP_KEY = -1); later words use the space before them.
+        const key = i > 0 ? i - 1 : LEAD_GAP_KEY;
+        stretches[key] = (stretches[key] ?? 0) + (start.x - x);
+        x = start.x;
       }
     }
     x += measure(text.charAt(i)) + (stretches[i] ?? 0);

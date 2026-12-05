@@ -11,7 +11,15 @@ import {
   assignSubLanes,
   buildCharLayout,
   computeCanvasWidth,
+  computeLyricDrag,
   computeStretchResize,
+  gapKeyBefore,
+  lyricSegments,
+  noteOnsets,
+  segmentSpan,
+  setGap,
+  type LyricDragStart,
+  type LyricSegment,
   computeVerticalLayout,
   createLyricMeasurer,
   isOnResizeHandle,
@@ -51,6 +59,7 @@ import {
   noteBlockRect,
   readPalette,
   type GhostPreview,
+  type LyricFocus,
   type MarqueeRect,
   type Palette,
   type Point,
@@ -133,7 +142,24 @@ interface MarqueeGesture {
   base: readonly string[];
 }
 
-type Gesture = MoveGesture | ResizeGesture | MarqueeGesture;
+/** Dragging one lyric word (or hyphen syllable) along the lyric strip. Notes never move. */
+interface LyricGesture {
+  kind: 'lyric';
+  segment: LyricSegment;
+  drag: LyricDragStart;
+  pointerStartX: number;
+  /** Note start x the word currently sits on after snapping, for the guide line; null when not snapped. */
+  snappedTo: number | null;
+  changed: boolean;
+}
+
+type Gesture = MoveGesture | ResizeGesture | MarqueeGesture | LyricGesture;
+
+/** Extra px either side of a lyric word that still grabs it. */
+const LYRIC_HIT_PAD = 4;
+/** A dragged word's start snaps to a note start within this many px (Alt bypasses). */
+const LYRIC_SNAP_PX = 10;
+const LYRIC_TOOLTIP = 'Drag to move this word · Shift: move the rest of the line with it · Alt: no snapping';
 
 interface WheelSession {
   noteId: string;
@@ -188,6 +214,8 @@ export class SheetController {
   private wheel: WheelSession | null = null;
   /** Alt held: rhythmic snapping is bypassed for the current move, resize or placement (SPEC-v3 §5.1). */
   private altHeld = false;
+  /** Shift held during a lyric drag: the rest of the line moves with the dragged word. */
+  private shiftHeld = false;
   private attached = false;
 
   constructor(canvas: HTMLCanvasElement, host: LaneHost) {
@@ -337,6 +365,7 @@ export class SheetController {
       // The active note is the last one selected, the same note the inspector and the piano inserter follow.
       activeId: this.host.getSelectedIds()[this.host.getSelectedIds().length - 1] ?? null,
       marquee: this.marquee,
+      lyricFocus: this.lyricFocusFor(line, layout),
       ghost: this.ghostFor(line, layout),
       stretchBadge: this.badgeFor(line, layout),
       playheadX: this.playheadX,
@@ -366,6 +395,30 @@ export class SheetController {
       hand: this.host.getActiveHand(midi),
       label: midiLabel(midi, this.host.getActiveAccidental()),
     };
+  }
+
+  /** The word being dragged, or the draggable word under the pointer. */
+  private lyricFocusFor(line: SheetLine, layout: LaneLayout): LyricFocus | null {
+    const g = this.gesture;
+    if (g && g.kind === 'lyric') {
+      const span = segmentSpan(g.segment, layout.charLayout);
+      return { x: span.x, right: span.right, dragging: true, guideX: g.snappedTo };
+    }
+    if (g || !this.pointer) return null;
+    const segment = this.segmentAt(this.pointer, line, layout);
+    if (!segment) return null;
+    const span = segmentSpan(segment, layout.charLayout);
+    return { x: span.x, right: span.right, dragging: false, guideX: null };
+  }
+
+  /** The lyric word (or hyphen syllable) under a point in the lyric strip, or null. */
+  private segmentAt(p: Point, line: SheetLine, layout: LaneLayout): LyricSegment | null {
+    if (p.y < layout.vLayout.lyricStripY || p.y > layout.vLayout.canvasHeight) return null;
+    for (const segment of lyricSegments(line.text)) {
+      const span = segmentSpan(segment, layout.charLayout);
+      if (p.x >= span.x - LYRIC_HIT_PAD && p.x <= span.right + LYRIC_HIT_PAD) return segment;
+    }
+    return null;
   }
 
   private badgeFor(line: SheetLine, layout: LaneLayout): Point | null {
@@ -511,6 +564,73 @@ export class SheetController {
     };
   }
 
+  /** Opens one undo step and snapshots the gaps either side of the grabbed lyric word. */
+  private startLyricDrag(line: SheetLine, layout: LaneLayout, segment: LyricSegment, p: Point, pointerId: number): void {
+    const segments = lyricSegments(line.text);
+    const next = segments[segments.findIndex((s) => s.start === segment.start) + 1];
+    const gapKey = gapKeyBefore(segment);
+    const nextKey = next ? gapKeyBefore(next) : null;
+
+    this.host.beginEdit();
+    this.canvas.setPointerCapture(pointerId);
+    this.gesture = {
+      kind: 'lyric',
+      segment,
+      drag: {
+        gapKey,
+        initialGap: line.stretches[gapKey] ?? 0,
+        startX: segmentSpan(segment, layout.charLayout).x,
+        nextKey,
+        nextInitial: nextKey === null ? 0 : (line.stretches[nextKey] ?? 0),
+      },
+      pointerStartX: p.x,
+      snappedTo: null,
+      changed: false,
+    };
+    this.canvas.style.cursor = 'grabbing';
+    this.draw();
+  }
+
+  /**
+   * Moves the dragged word so its start follows the pointer, snapping to the nearest note start.
+   * Alone, the next word stays put until the dragged one reaches it; with Shift the rest moves along.
+   */
+  private applyLyricDrag(g: LyricGesture, p: Point): void {
+    const line = this.host.getLine();
+    const wanted = g.drag.startX + (p.x - g.pointerStartX);
+
+    let snap: number | null = null;
+    if (!this.altHeld) {
+      for (const x of noteOnsets(line.notes)) {
+        const d = Math.abs(x - wanted);
+        if (d <= LYRIC_SNAP_PX && (snap === null || d < Math.abs(snap - wanted))) snap = x;
+      }
+    }
+
+    const r = computeLyricDrag(g.drag, snap ?? wanted, this.shiftHeld);
+    const landedX = g.drag.startX + (r.gap - g.drag.initialGap);
+    g.snappedTo = snap !== null && Math.abs(landedX - snap) < 0.5 ? snap : null;
+
+    const before = line.stretches[g.drag.gapKey] ?? 0;
+    const nextBefore = g.drag.nextKey === null ? 0 : (line.stretches[g.drag.nextKey] ?? 0);
+    const moved = Math.abs(r.gap - before) > 0.01 || (r.nextGap !== null && Math.abs(r.nextGap - nextBefore) > 0.01);
+    if (!moved) {
+      this.draw();
+      return;
+    }
+
+    if (!g.changed) {
+      // A gap moved by hand belongs to the lyric now, not to the note that once pushed it open.
+      for (const note of line.notes) {
+        if (note.stretchAnchor === g.drag.gapKey || note.stretchAnchor === g.drag.nextKey) delete note.stretchAnchor;
+      }
+    }
+    g.changed = true;
+    setGap(line.stretches, g.drag.gapKey, r.gap);
+    if (r.nextGap !== null && g.drag.nextKey !== null) setGap(line.stretches, g.drag.nextKey, r.nextGap);
+    this.commit();
+  }
+
   private readonly handlePointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return;
     this.ctrlHeld = e.ctrlKey || e.metaKey;
@@ -523,6 +643,15 @@ export class SheetController {
 
     const line = this.host.getLine();
     const layout = this.computeLayout(line);
+    this.shiftHeld = e.shiftKey;
+
+    // A press on a lyric word starts dragging it along the strip.
+    const segment = this.segmentAt(p, line, layout);
+    if (segment) {
+      this.startLyricDrag(line, layout, segment, p, e.pointerId);
+      return;
+    }
+
     // The status band above row C holds only difficulty pills, so clicks there place nothing.
     if (p.x < GUTTER_W || p.y < HEADER_BAND_H || p.y >= layout.vLayout.gridHeight) {
       this.setSelection([]);
@@ -631,6 +760,7 @@ export class SheetController {
   private readonly handlePointerMove = (e: PointerEvent): void => {
     this.ctrlHeld = e.ctrlKey || e.metaKey;
     this.altHeld = e.altKey;
+    this.shiftHeld = e.shiftKey;
     const p = this.localPoint(e);
     this.pointer = p;
 
@@ -641,9 +771,10 @@ export class SheetController {
 
     const line = this.host.getLine();
     const layout = this.computeLayout(line);
+    const onLyric = this.segmentAt(p, line, layout) !== null;
     const hit = this.hitTest(p, line, layout);
-    this.canvas.style.cursor = cursorFor(hit, p, layout.vLayout.gridHeight);
-    const tooltip = this.reasonAt(p, line);
+    this.canvas.style.cursor = onLyric ? 'grab' : cursorFor(hit, p, layout.vLayout.gridHeight);
+    const tooltip = onLyric ? LYRIC_TOOLTIP : this.reasonAt(p, line);
     if (this.canvas.title !== tooltip) this.canvas.title = tooltip;
     this.draw();
   };
@@ -681,6 +812,10 @@ export class SheetController {
     if (!g) return;
     if (g.kind === 'marquee') {
       this.applyMarquee(g, p);
+      return;
+    }
+    if (g.kind === 'lyric') {
+      this.applyLyricDrag(g, p);
       return;
     }
 

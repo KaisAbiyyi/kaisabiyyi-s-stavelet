@@ -14,6 +14,8 @@
   const index = $derived(store.indexOfLine(lineId));
   const noteCount = $derived(line?.notes.length ?? 0);
   const stretchCount = $derived(Object.keys(line?.stretches ?? {}).length);
+  /** Align needs a lyric and at least one note to align it to. */
+  const canAlign = $derived((line?.text.trim() ?? '') !== '' && noteCount > 0);
 
   /** Summary of the line's difficulty: shown only when a HARD or IMPOSSIBLE chord exists (SPEC-v3 §8.3). */
   const difficulty = $derived.by((): { label: string; impossible: boolean } | null => {
@@ -121,11 +123,19 @@
         aria-label={isPlayingHere ? `Stop line ${index + 1}` : `Play line ${index + 1} only`}
         onclick={togglePlayLine}
       >{isPlayingHere ? '■ Stop' : '▶ Line'}</button>
+      {#if canAlign}
+        <button
+          type="button"
+          class="lane-btn"
+          title="Start each word under the next melody note. Write syllables with a hyphen (Twin-kle) to give each one its own note. Notes do not move."
+          onclick={() => store.alignLyricToNotes(lineId)}
+        >Align Lyric</button>
+      {/if}
       {#if stretchCount > 0}
         <button
           type="button"
           class="lane-btn"
-          title="Remove the lyric stretches on this line and move the notes back"
+          title="Remove the lyric gaps on this line. Notes that pushed a gap open with Ctrl+Resize move back."
           onclick={() => store.resetLineStretches(lineId)}
         >Reset Stretch</button>
       {/if}
