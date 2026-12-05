@@ -4,50 +4,18 @@
   import TabConverter from './components/TabConverter.svelte';
   import SheetLane from './components/SheetLane.svelte';
   import { store } from './lib/store.svelte';
-  import { resumeAudio, startPlayback } from './lib/audio';
-  import type { PlaybackHandle } from './lib/types';
 
-  let handle: PlaybackHandle | null = null;
-
-  /** Plays from the active line to the end of the song (§8, §7 Space). */
-  function startFromActiveLine(): void {
-    const start = store.activeLineIndex;
-    const lines = store.lines.slice(start);
-    if (lines.length === 0) return;
-
-    void resumeAudio();
-    store.beginPlayback();
-
-    let ended = false;
-    const started = startPlayback(lines, {
-      bpm: store.song.bpm,
-      onFrame: (frame) =>
-        store.setPlayhead({ lineIndex: frame.lineIndex + start, playheadX: frame.playheadX }),
-      onEnd: () => {
-        ended = true;
-        handle = null;
-        store.endPlayback();
-      },
-    });
-    if (!ended) handle = started;
-  }
-
-  function stopPlayback(): void {
-    handle?.stop();
-    handle = null;
-    store.endPlayback();
-  }
-
+  /** Space and the toolbar button share one playback: from the active line to the end, or stop (§8, §7 Space). */
   function togglePlay(): void {
-    if (store.playing) stopPlayback();
-    else startFromActiveLine();
+    if (store.playing) store.stopPlayback();
+    else store.playFrom(store.activeLineIndex);
   }
 
   // Flush the debounced save when the page is hidden or closed.
   $effect(() => store.attachPersistence());
 
   // Silence any sound still scheduled when the app unmounts.
-  $effect(() => () => stopPlayback());
+  $effect(() => () => store.stopPlayback());
 
   /** Keys typed into a field belong to that field. */
   function isTextEntry(target: EventTarget | null): boolean {

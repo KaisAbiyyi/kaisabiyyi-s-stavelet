@@ -1,9 +1,11 @@
-// Keyline — Svelte 5 rune store: song state, undo, persistence, JSON import/export, demo song (SPEC.md §5, §9).
+// Keyline — Svelte 5 rune store: song state, undo, persistence, JSON import/export, demo song, playback (SPEC.md §5, §9; SPEC-v3 §4.2, §8).
 
-import { CONTENT_X, DEFAULT_NOTE_WIDTH, MIN_NOTE_WIDTH, buildCharLayout, createLyricMeasurer } from './layout';
+import { CONTENT_X, DEFAULT_NOTE_WIDTH, DOWNSTREAM_TOLERANCE, MIN_NOTE_WIDTH, buildCharLayout, createLyricMeasurer, removeNoteWithStretchCleanup } from './layout';
+import type { TextMeasurer } from './layout';
 import { clamp, clampMidi } from './music';
+import { resumeAudio, startPlayback } from './audio';
 import type { LaneHost } from './canvas/controller';
-import type { AccidentalPref, Hand, NoteSpan, SheetLine, SnapDivision, SongProject } from './types';
+import type { AccidentalPref, Hand, NoteSpan, PlaybackHandle, SheetLine, SnapDivision, SongProject } from './types';
 
 // ---- Constants --------------------------------------------------------------
 
@@ -20,6 +22,9 @@ export const OCTAVE_MIN = 0;
 export const OCTAVE_MAX = 8;
 export const DEFAULT_OCTAVE = 4;
 
+/** Tabs of the floating studio dock (SPEC-v3 §8.1). */
+export type DockTab = 'piano' | 'guitar' | 'lyrics';
+
 /** Playback position reported to the sheet lanes. lineIndex is an index into store.lines. */
 export interface PlayheadState {
   lineIndex: number;
@@ -33,6 +38,12 @@ interface LineState {
 }
 
 type UndoSnapshot = Record<string, LineState>;
+
+/** One undo step: the line state before the change, and the line the change created, if any. */
+interface UndoEntry {
+  states: UndoSnapshot;
+  addedLineId?: string;
+}
 
 // ---- Small helpers ----------------------------------------------------------
 
@@ -177,16 +188,28 @@ export function createDemoSong(): SongProject {
 
 // ---- Persistence of UI preferences ------------------------------------------
 
-function loadLyricsOpen(): boolean {
+interface UiPrefs {
+  lyricsOpen: boolean;
+  dockOpen: boolean;
+  dockTab: DockTab;
+}
+
+/** Reads the UI preferences. Missing or corrupt values fall back to the first-visit defaults. */
+function loadUiPrefs(): UiPrefs {
+  const prefs: UiPrefs = { lyricsOpen: true, dockOpen: true, dockTab: 'piano' };
   try {
     const raw = localStorage.getItem(UI_STORAGE_KEY);
-    if (!raw) return true;
+    if (!raw) return prefs;
     const parsed: unknown = JSON.parse(raw);
-    if (isRecord(parsed) && typeof parsed.lyricsOpen === 'boolean') return parsed.lyricsOpen;
+    if (!isRecord(parsed)) return prefs;
+    if (typeof parsed.lyricsOpen === 'boolean') prefs.lyricsOpen = parsed.lyricsOpen;
+    if (typeof parsed.dockOpen === 'boolean') prefs.dockOpen = parsed.dockOpen;
+    const tab = parsed.dockTab;
+    if (tab === 'piano' || tab === 'guitar' || tab === 'lyrics') prefs.dockTab = tab;
   } catch {
-    // Corrupt or unavailable storage: fall through to the first-visit default.
+    // Corrupt or unavailable storage: keep the defaults.
   }
-  return true;
+  return prefs;
 }
 
 function loadInitialSong(): SongProject {
@@ -202,6 +225,8 @@ function loadInitialSong(): SongProject {
   return createDemoSong();
 }
 
+const initialUi = loadUiPrefs();
+
 // ---- Store ------------------------------------------------------------------
 
 class SongStore {
@@ -212,18 +237,25 @@ class SongStore {
   activeOctave = $state(DEFAULT_OCTAVE);
   activeHand = $state<Hand>('RH');
   activeAccidental = $state<AccidentalPref>('sharp');
-  /** Rhythmic snap step for move, resize and placement (SPEC-v3 §5.1). Default 1/4 = 20px sixteenth grid. */
-  activeSnap = $state<SnapDivision>('1/4');
+  /** Rhythmic snap for move, resize and placement (SPEC-v3 §5.1). Default 1/4 = 20px sixteenth grid. */
+  snapDivision = $state<SnapDivision>('1/4');
   activeLineId = $state<string | null>(null);
   playing = $state(false);
   playhead = $state<PlayheadState | null>(null);
-  lyricsOpen = $state(loadLyricsOpen());
+  lyricsOpen = $state(initialUi.lyricsOpen);
+  /** Floating studio dock (SPEC-v3 §8.1): open or minimized, and the visible tab. */
+  dockOpen = $state(initialUi.dockOpen);
+  dockTab = $state<DockTab>(initialUi.dockTab);
   notice = $state<string | null>(null);
   converterOpen = $state(false);
 
-  private undoStack: UndoSnapshot[] = [];
+  private undoStack: UndoEntry[] = [];
   private pending: UndoSnapshot | null = null;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private measurer: TextMeasurer | null = null;
+  private playbackHandle: PlaybackHandle | null = null;
+  /** Identifies the current playback, so a stopped playback's late callbacks cannot touch a newer one. */
+  private playToken = 0;
 
   constructor() {
     this.activeLineId = this.song.lines[0]?.id ?? null;
@@ -271,7 +303,7 @@ class SongStore {
       getActiveOctave: () => this.activeOctave,
       getActiveHand: () => this.activeHand,
       getActiveAccidental: () => this.activeAccidental,
-      getSnapDivision: () => this.activeSnap,
+      getSnapDivision: () => this.snapDivision,
       beginEdit: () => this.beginEdit(),
       endEdit: (changed) => this.endEdit(changed),
       onChange: () => this.markDirty(),
@@ -320,8 +352,84 @@ class SongStore {
     if (this.indexOfLine(id) >= 0) this.activeLineId = id;
   }
 
+  /**
+   * Appends a lyric line (empty unless `text` is given) and makes it active. One undo step:
+   * Ctrl+Z removes the line again.
+   */
+  addLine(text = ''): SheetLine {
+    const line: SheetLine = { id: newId('line-'), text, stretches: {}, notes: [] };
+    this.beginEdit();
+    this.song.lines.push(line);
+    this.activeLineId = line.id;
+    this.endEdit(true, line.id);
+    return line;
+  }
+
+  /**
+   * Deletes one note and cleans up its lyric stretch (SPEC-v3 §4.2). One undo step.
+   * Returns false when the line or the note does not exist.
+   */
+  deleteNote(lineId: string, noteId: string): boolean {
+    const line = this.findLine(lineId);
+    if (!line) return false;
+    this.beginEdit();
+    const removed = removeNoteWithStretchCleanup(line, noteId, this.measureText());
+    this.endEdit(removed);
+    return removed;
+  }
+
+  /**
+   * Clears every lyric stretch on a line and moves the notes after each gap back by that gap's
+   * width, so the notes line up with the lyric again. Notes lose their stretch ownership. One
+   * undo step. Returns false when the line has no stretches.
+   */
+  resetLineStretches(lineId: string): boolean {
+    const line = this.findLine(lineId);
+    if (!line) return false;
+    // Largest index first. A gap's position depends only on the gaps before it, so working from
+    // the end keeps the earlier gaps' positions valid while each one is removed.
+    const anchors = Object.keys(line.stretches).map(Number).sort((a, b) => b - a);
+    if (anchors.length === 0) return false;
+
+    this.beginEdit();
+    const measure = this.measureText();
+    for (const anchor of anchors) {
+      const removedPx = line.stretches[anchor] ?? 0;
+      const entry = buildCharLayout(line, measure)[anchor];
+      delete line.stretches[anchor];
+      if (!entry || removedPx <= 0) continue;
+      const cutoffX = entry.x + entry.width;
+      for (const note of line.notes) {
+        if (note.x >= cutoffX - DOWNSTREAM_TOLERANCE) note.x = Math.max(CONTENT_X, note.x - removedPx);
+      }
+    }
+    for (const note of line.notes) delete note.stretchAnchor;
+    this.endEdit(true);
+    return true;
+  }
+
+  /** Lazily created measurer, using the same lyric font as the sheet so note positions match. */
+  private measureText(): TextMeasurer {
+    if (this.measurer === null) {
+      const ctx = document.createElement('canvas').getContext('2d');
+      if (!ctx) throw new Error('Keyline: 2D canvas context is unavailable');
+      this.measurer = createLyricMeasurer(ctx);
+    }
+    return this.measurer;
+  }
+
   toggleLyrics(): void {
     this.lyricsOpen = !this.lyricsOpen;
+    this.saveUi();
+  }
+
+  toggleDock(): void {
+    this.dockOpen = !this.dockOpen;
+    this.saveUi();
+  }
+
+  setDockTab(tab: DockTab): void {
+    this.dockTab = tab;
     this.saveUi();
   }
 
@@ -331,7 +439,7 @@ class SongStore {
 
   /**
    * Inserts converted tab notes (SPEC-v2 B.2). 'append' adds them after the notes of the active
-   * line as one undo step. 'newLine' creates a new lyric line for them; that step is not undoable.
+   * line. 'newLine' creates a new lyric line for them. Each is one undo step.
    */
   insertNotes(specs: Array<Omit<NoteSpan, 'id'>>, mode: 'append' | 'newLine', labelText?: string): void {
     if (specs.length === 0) return;
@@ -373,9 +481,10 @@ class SongStore {
         hand: s.hand,
       })),
     };
+    this.beginEdit();
     this.song.lines.push(line);
     this.activeLineId = line.id;
-    this.markDirty();
+    this.endEdit(true, line.id);
   }
 
   setActiveOctave(octave: number): void {
@@ -386,8 +495,8 @@ class SongStore {
     this.activeHand = hand;
   }
 
-  setActiveSnap(division: SnapDivision): void {
-    this.activeSnap = division;
+  setSnapDivision(division: SnapDivision): void {
+    this.snapDivision = division;
   }
 
   setActiveAccidental(accidental: AccidentalPref): void {
@@ -410,24 +519,36 @@ class SongStore {
     if (this.pending === null) this.pending = this.snapshot();
   }
 
-  /** Closes the undo step. A step with no change is discarded. */
-  endEdit(changed: boolean): void {
+  /**
+   * Closes the undo step. A step with no change is discarded. `addedLineId` names a line the step
+   * created, so that undo can remove it.
+   */
+  endEdit(changed: boolean, addedLineId?: string): void {
     const before = this.pending;
     this.pending = null;
     if (!before || !changed) return;
-    this.undoStack.push(before);
+    this.undoStack.push({ states: before, addedLineId });
     if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
     this.undoCount = this.undoStack.length;
     this.markDirty();
   }
 
-  /** Restores notes and stretches from the most recent undo step. Returns false when there is nothing to undo. */
+  /**
+   * Restores notes, stretches and lines from the most recent undo step. Returns false when there
+   * is nothing to undo.
+   */
   undo(): boolean {
     if (this.pending !== null) return false;
-    const snap = this.undoStack.pop();
-    if (!snap) return false;
+    const entry = this.undoStack.pop();
+    if (!entry) return false;
+
+    if (entry.addedLineId !== undefined) {
+      const index = this.indexOfLine(entry.addedLineId);
+      if (index >= 0) this.song.lines.splice(index, 1);
+      if (this.activeLineId === entry.addedLineId) this.activeLineId = this.song.lines[0]?.id ?? null;
+    }
     for (const line of this.song.lines) {
-      const saved = snap[line.id];
+      const saved = entry.states[line.id];
       if (!saved) continue;
       line.notes = saved.notes;
       line.stretches = { ...saved.stretches };
@@ -472,7 +593,53 @@ class SongStore {
     return true;
   }
 
-  // ---- Playback state -------------------------------------------------------
+  // ---- Playback -------------------------------------------------------------
+
+  /** Plays from the line at `startIndex` to the end of the song. */
+  playFrom(startIndex: number): void {
+    const start = Math.max(0, startIndex);
+    this.play(this.song.lines.slice(start), start);
+  }
+
+  /** Plays a single line on its own. */
+  playLine(lineId: string): void {
+    const index = this.indexOfLine(lineId);
+    if (index < 0) return;
+    this.play([this.song.lines[index]], index);
+  }
+
+  /** Stops any playback in progress and clears the playhead. */
+  stopPlayback(): void {
+    this.playToken++;
+    this.playbackHandle?.stop();
+    this.playbackHandle = null;
+    this.endPlayback();
+  }
+
+  /** `offset` maps a frame's index within `lines` back to the song's line index. */
+  private play(lines: SheetLine[], offset: number): void {
+    this.stopPlayback();
+    if (lines.length === 0) return;
+
+    void resumeAudio();
+    this.beginPlayback();
+    const token = this.playToken;
+    let ended = false;
+    const handle = startPlayback(lines, {
+      bpm: this.song.bpm,
+      onFrame: (frame) => {
+        if (token !== this.playToken) return;
+        this.setPlayhead({ lineIndex: frame.lineIndex + offset, playheadX: frame.playheadX });
+      },
+      onEnd: () => {
+        if (token !== this.playToken) return;
+        ended = true;
+        this.playbackHandle = null;
+        this.endPlayback();
+      },
+    });
+    if (!ended && token === this.playToken) this.playbackHandle = handle;
+  }
 
   beginPlayback(): void {
     this.playing = true;
@@ -515,8 +682,9 @@ class SongStore {
   }
 
   private saveUi(): void {
+    const prefs: UiPrefs = { lyricsOpen: this.lyricsOpen, dockOpen: this.dockOpen, dockTab: this.dockTab };
     try {
-      localStorage.setItem(UI_STORAGE_KEY, JSON.stringify({ lyricsOpen: this.lyricsOpen }));
+      localStorage.setItem(UI_STORAGE_KEY, JSON.stringify(prefs));
     } catch {
       // Preference only; losing it is harmless.
     }

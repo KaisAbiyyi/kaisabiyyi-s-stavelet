@@ -2,8 +2,9 @@
 // Pure module: no DOM or Svelte imports.
 
 import { CONTENT_X, DEFAULT_NOTE_WIDTH, MIN_NOTE_WIDTH } from './layout';
-import { clamp, clampMidi, pitchClassFromMidi } from './music';
-import type { AccidentalPref, Hand } from './types';
+import { clamp, clampMidi, midiLabel, pitchClassFromMidi } from './music';
+import { applyAutoHands } from './ergonomics';
+import type { AccidentalPref, Hand, NoteSpan } from './types';
 
 // ---- Tunings (B.1.1, B.1.2) -------------------------------------------------
 
@@ -30,8 +31,27 @@ export const GUITAR_TUNINGS: readonly GuitarTuning[] = [
 
 /** Notes below Middle C (C4 = 60) use the left hand; C4 and above use the right hand. */
 const HAND_SPLIT_MIDI = 60;
-const MAX_FRET = 24;
 const MAX_CAPO = 12;
+
+/** Fretboard range (SPEC-v3 §7.3). */
+export const MIN_FRET = 0;
+export const MAX_FRET = 24;
+
+export function isValidFret(fret: number): boolean {
+  return Number.isInteger(fret) && fret >= MIN_FRET && fret <= MAX_FRET;
+}
+
+/** Standard fretboard inlay markers: one dot, a double dot, or none (SPEC-v3 §7.3). */
+export type InlayKind = 'single' | 'double' | null;
+
+const SINGLE_INLAY_FRETS: ReadonlySet<number> = new Set([3, 5, 7, 9, 15, 17, 19, 21]);
+const DOUBLE_INLAY_FRETS: ReadonlySet<number> = new Set([12, 24]);
+
+export function inlayKind(fret: number): InlayKind {
+  if (SINGLE_INLAY_FRETS.has(fret)) return 'single';
+  if (DOUBLE_INLAY_FRETS.has(fret)) return 'double';
+  return null;
+}
 
 export function handForMidi(midi: number): Hand {
   return midi < HAND_SPLIT_MIDI ? 'LH' : 'RH';
@@ -40,6 +60,19 @@ export function handForMidi(midi: number): Hand {
 /** stringNumber 6 is the lowest string, stored at index 0 of the tuning tuple. */
 export function openMidiForString(tuning: TuningStrings, stringNumber: number): number {
   return tuning[6 - stringNumber];
+}
+
+export interface TuningNoteLabels {
+  /** Index 0 is the lowest string (String 6), matching the tuning tuple. */
+  lowToHigh: string[];
+  /** Top-to-bottom visual order of a tab: the thinnest string first. */
+  highToLow: string[];
+}
+
+/** Note names of the open strings, e.g. `E2 A2 D3 G3 B3 E4` for standard tuning (SPEC-v3 §7.1). */
+export function tuningNoteLabels(tuning: TuningStrings, accidental: AccidentalPref = 'sharp'): TuningNoteLabels {
+  const lowToHigh = tuning.map((midi) => midiLabel(midi, accidental));
+  return { lowToHigh, highToLow: [...lowToHigh].reverse() };
 }
 
 /** Concert-pitch MIDI for a fret, clamped to the piano range 21..108 (B.1.1). */
@@ -280,6 +313,34 @@ function scanTabLine(line: string, stringNumber: number, offset: number, out: Ta
 }
 
 /**
+ * Runs applyAutoHands on each tab column separately: notes in one column sound together and form
+ * a chord, while columns are sequential. Grouping the whole block would merge every column, because
+ * neighbouring columns overlap horizontally at the default note width.
+ */
+export function assignAutoHands(notes: ParsedTabNote[]): void {
+  const byColumn = new Map<number, ParsedTabNote[]>();
+  for (const note of notes) {
+    const group = byColumn.get(note.col);
+    if (group) group.push(note);
+    else byColumn.set(note.col, [note]);
+  }
+  for (const group of byColumn.values()) {
+    const spans: NoteSpan[] = group.map((note, i) => ({
+      id: String(i),
+      midi: note.midi,
+      x: note.x,
+      width: note.width,
+      accidental: note.accidental,
+      hand: note.hand,
+    }));
+    applyAutoHands(spans);
+    group.forEach((note, i) => {
+      note.hand = spans[i].hand;
+    });
+  }
+}
+
+/**
  * Parses 6-line ASCII tab blocks. Line 0 is string 1 (highest) and line 5 is string 6 (lowest).
  * Blocks are placed side by side with a 3-column gap, and x positions are pixel-scaled from the
  * leftmost column.
@@ -322,6 +383,7 @@ export function parseAsciiTab(text: string, options: TabParseOptions): TabParseR
       };
     })
     .sort((a, b) => a.x - b.x || a.midi - b.midi);
+  if (options.handMode === 'auto') assignAutoHands(notes);
 
   let warning: string | null = null;
   if (blocks.length === 0) {
