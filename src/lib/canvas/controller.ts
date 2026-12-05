@@ -1,4 +1,4 @@
-// Keyline — pointer and keyboard state machine for one sheet lane (SPEC.md §6.3, §6.4, §7).
+// Keyline — pointer and keyboard state machine for one sheet lane (SPEC.md §6.3, §6.4, §7; SPEC-v2 A.7).
 // Mutates the live SheetLine supplied by the host, redraws through renderer.ts, and reports
 // each edit so the host can persist it and group it into one undo step.
 
@@ -12,6 +12,7 @@ import {
   buildCharLayout,
   computeCanvasWidth,
   computeStretchResize,
+  computeVerticalLayout,
   createLyricMeasurer,
   findAnchorCharIndex,
   isOnResizeHandle,
@@ -19,17 +20,18 @@ import {
   snapshotDownstream,
   type StretchResizeStart,
   type TextMeasurer,
+  yToPitchSlotInLayout,
 } from '../layout';
-import {
-  GRID_HEIGHT,
-  isBlackKey,
-  midiForSlot,
-  midiLabel,
-  shiftOctave,
-  withPitchClass,
-  yToPitchSlot,
-} from '../music';
-import type { AccidentalPref, CharLayout, Hand, NoteSpan, SheetLine, SubLaneAssignment } from '../types';
+import { isBlackKey, midiForSlot, midiLabel, shiftOctave, withPitchClass } from '../music';
+import type {
+  AccidentalPref,
+  CharLayout,
+  Hand,
+  NoteSpan,
+  SheetLine,
+  SubLaneAssignment,
+  VerticalLayout,
+} from '../types';
 import {
   drawSheet,
   fitCanvas,
@@ -66,6 +68,7 @@ type Hit = { kind: 'edge'; noteId: string } | { kind: 'body'; noteId: string } |
 interface LaneLayout {
   charLayout: CharLayout[];
   subLanes: Map<string, SubLaneAssignment>;
+  vLayout: VerticalLayout;
   canvasWidth: number;
 }
 
@@ -109,10 +112,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT';
 }
 
-function cursorFor(hit: Hit, p: Point): string {
+function cursorFor(hit: Hit, p: Point, gridHeight: number): string {
   if (hit.kind === 'edge') return 'ew-resize';
   if (hit.kind === 'body') return 'grab';
-  if (p.y < GRID_HEIGHT && p.x >= GUTTER_W) return 'crosshair';
+  if (p.y < gridHeight && p.x >= GUTTER_W) return 'crosshair';
   return 'default';
 }
 
@@ -122,6 +125,9 @@ export class SheetController {
   private readonly measure: TextMeasurer;
   private palette: Palette;
   private cssWidth = 0;
+  private cssHeight = CANVAS_HEIGHT;
+  /** Row bands held still while a move gesture runs, so rows never jitter mid-drag (SPEC-v2 A.7). */
+  private frozenVLayout: VerticalLayout | null = null;
   private selectedId: string | null = null;
   private gesture: Gesture | null = null;
   private pointer: Point | null = null;
@@ -254,11 +260,14 @@ export class SheetController {
 
   // ---- Layout and rendering -----------------------------------------------
 
+  /** Row bands come from the frozen layout during a move gesture, otherwise from the live sub-lanes. */
   private computeLayout(line: SheetLine): LaneLayout {
     const charLayout = buildCharLayout(line, this.measure);
+    const subLanes = assignSubLanes(line.notes);
     return {
       charLayout,
-      subLanes: assignSubLanes(line.notes),
+      subLanes,
+      vLayout: this.frozenVLayout ?? computeVerticalLayout(subLanes),
       canvasWidth: computeCanvasWidth(this.host.getContainerWidth(), line.notes, charLayout),
     };
   }
@@ -267,12 +276,14 @@ export class SheetController {
     const line = this.host.getLine();
     const layout = this.computeLayout(line);
     this.cssWidth = layout.canvasWidth;
+    this.cssHeight = layout.vLayout.canvasHeight;
 
     const model: SheetRenderModel = {
       cssWidth: layout.canvasWidth,
       notes: line.notes,
       charLayout: layout.charLayout,
       subLanes: layout.subLanes,
+      vLayout: layout.vLayout,
       selectedId: this.selectedId,
       ghost: this.ghostFor(line, layout),
       stretchBadge: this.badgeFor(line, layout),
@@ -280,20 +291,20 @@ export class SheetController {
       palette: this.palette,
     };
 
-    const ctx = fitCanvas(this.canvas, layout.canvasWidth, CANVAS_HEIGHT);
+    const ctx = fitCanvas(this.canvas, layout.canvasWidth, layout.vLayout.canvasHeight);
     drawSheet(ctx, model);
   }
 
   private ghostFor(line: SheetLine, layout: LaneLayout): GhostPreview | null {
     const p = this.pointer;
-    if (!p || this.gesture !== null || p.y >= GRID_HEIGHT || p.x < GUTTER_W) return null;
+    if (!p || this.gesture !== null || p.y >= layout.vLayout.gridHeight || p.x < GUTTER_W) return null;
     if (this.hitTest(p, line, layout).kind !== 'empty') return null;
 
-    const slot = yToPitchSlot(p.y);
+    const slot = yToPitchSlotInLayout(p.y, layout.vLayout);
     const midi = midiForSlot(slot, this.host.getActiveOctave());
     return {
       x: Math.max(CONTENT_X, p.x),
-      centerY: slot.centerY,
+      slotKey: slot.slotKey,
       isBlack: slot.isBlack,
       hand: this.host.getActiveHand(),
       label: midiLabel(midi, this.host.getActiveAccidental()),
@@ -313,11 +324,11 @@ export class SheetController {
 
   /** Resize handles take priority over bodies. Later notes are on top, so they are tested first. */
   private hitTest(p: Point, line: SheetLine, layout: LaneLayout): Hit {
-    if (p.y < 0 || p.y >= GRID_HEIGHT || p.x < GUTTER_W) return { kind: 'empty' };
+    if (p.y < 0 || p.y >= layout.vLayout.gridHeight || p.x < GUTTER_W) return { kind: 'empty' };
 
     for (let i = line.notes.length - 1; i >= 0; i--) {
       const note = line.notes[i];
-      const rect = noteBlockRect(note, layout.subLanes.get(note.id));
+      const rect = noteBlockRect(note, layout.subLanes.get(note.id), layout.vLayout);
       if (isOnResizeHandle(note, p.x) && p.y >= rect.y && p.y <= rect.y + rect.h) {
         return { kind: 'edge', noteId: note.id };
       }
@@ -325,7 +336,7 @@ export class SheetController {
 
     for (let i = line.notes.length - 1; i >= 0; i--) {
       const note = line.notes[i];
-      const rect = noteBlockRect(note, layout.subLanes.get(note.id));
+      const rect = noteBlockRect(note, layout.subLanes.get(note.id), layout.vLayout);
       if (p.x >= note.x && p.x <= note.x + note.width && p.y >= rect.y && p.y <= rect.y + rect.h) {
         return { kind: 'body', noteId: note.id };
       }
@@ -369,6 +380,7 @@ export class SheetController {
     const g = this.gesture;
     if (!g) return;
     this.gesture = null;
+    this.frozenVLayout = null;
     this.host.endEdit(g.changed);
   }
 
@@ -393,7 +405,7 @@ export class SheetController {
   private localPoint(e: MouseEvent): Point {
     const rect = this.canvas.getBoundingClientRect();
     const scaleX = rect.width > 0 ? this.cssWidth / rect.width : 1;
-    const scaleY = rect.height > 0 ? CANVAS_HEIGHT / rect.height : 1;
+    const scaleY = rect.height > 0 ? this.cssHeight / rect.height : 1;
     return {
       x: (e.clientX - rect.left) * scaleX,
       y: (e.clientY - rect.top) * scaleY,
@@ -420,14 +432,14 @@ export class SheetController {
     const p = this.localPoint(e);
     this.pointer = p;
 
-    if (p.x < GUTTER_W || p.y >= GRID_HEIGHT) {
+    const line = this.host.getLine();
+    const layout = this.computeLayout(line);
+    if (p.x < GUTTER_W || p.y >= layout.vLayout.gridHeight) {
       this.setSelection(null);
       this.draw();
       return;
     }
 
-    const line = this.host.getLine();
-    const layout = this.computeLayout(line);
     const hit = this.hitTest(p, line, layout);
 
     if (hit.kind !== 'empty') {
@@ -451,6 +463,7 @@ export class SheetController {
         this.canvas.style.cursor = 'ew-resize';
       } else {
         playNote(note.midi);
+        this.frozenVLayout = layout.vLayout;
         this.gesture = { kind: 'move', noteId: note.id, grabOffsetX: p.x - note.x, changed: false };
         this.canvas.style.cursor = 'grabbing';
       }
@@ -459,7 +472,7 @@ export class SheetController {
     }
 
     // Empty grid: create a note at the active octave and let the pointer drag it.
-    const slot = yToPitchSlot(p.y);
+    const slot = yToPitchSlotInLayout(p.y, layout.vLayout);
     const midi = midiForSlot(slot, this.host.getActiveOctave());
     const note: NoteSpan = {
       id: makeNoteId(),
@@ -471,6 +484,7 @@ export class SheetController {
     };
 
     this.host.beginEdit();
+    this.frozenVLayout = layout.vLayout;
     line.notes.push(note);
     this.setSelection(note.id);
     this.canvas.setPointerCapture(e.pointerId);
@@ -491,8 +505,9 @@ export class SheetController {
     }
 
     const line = this.host.getLine();
-    const hit = this.hitTest(p, line, this.computeLayout(line));
-    this.canvas.style.cursor = cursorFor(hit, p);
+    const layout = this.computeLayout(line);
+    const hit = this.hitTest(p, line, layout);
+    this.canvas.style.cursor = cursorFor(hit, p, layout.vLayout.gridHeight);
     this.draw();
   };
 
@@ -527,8 +542,10 @@ export class SheetController {
 
     if (g.kind === 'move') {
       // §7: move freely in X (min CONTENT_X); snap in Y, keeping the octave.
+      // The frozen layout is used here, so the pitch under the pointer does not shift while dragging.
+      const layout = this.computeLayout(line);
       const nextX = Math.max(CONTENT_X, p.x - g.grabOffsetX);
-      const nextMidi = withPitchClass(note.midi, yToPitchSlot(p.y).pitchClass);
+      const nextMidi = withPitchClass(note.midi, yToPitchSlotInLayout(p.y, layout.vLayout).pitchClass);
       if (nextX !== note.x || nextMidi !== note.midi) g.changed = true;
       note.x = nextX;
       if (nextMidi !== note.midi) {

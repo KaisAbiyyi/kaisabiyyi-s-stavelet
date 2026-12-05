@@ -1,29 +1,17 @@
-// Keyline — HiDPI Canvas 2D renderer for one lyric-line sheet (SPEC.md §3, §6.1, §6.3, §6.4, §7).
+// Keyline — HiDPI Canvas 2D renderer for one lyric-line sheet (SPEC.md §3, §6.1, §6.3, §6.4, §7; SPEC-v2 A.6).
 // Pure painting: the controller supplies geometry and interaction state; this file draws only.
 
 import {
-  CANVAS_HEIGHT,
   DEFAULT_NOTE_WIDTH,
   DIVIDER_HEIGHT,
   GUTTER_W,
   LYRIC_FONT,
   LYRIC_STRIP_HEIGHT,
-  LYRIC_STRIP_Y,
+  slotBlockY,
   stretchDotXs,
-  subLaneRect,
 } from '../layout';
-import {
-  GRID_HEIGHT,
-  ROW_COUNT,
-  ROW_HEIGHT,
-  SHARP_AFTER_ROWS,
-  clamp,
-  isBlackKey,
-  midiLabel,
-  pitchClassFromMidi,
-  slotForPitchClass,
-} from '../music';
-import type { CharLayout, Hand, NoteSpan, SubLaneAssignment } from '../types';
+import { ROW_COUNT, SHARP_AFTER_ROWS, clamp, isBlackKey, midiLabel, slotKeyForMidi } from '../music';
+import type { CharLayout, Hand, NoteSpan, SubLaneAssignment, VerticalLayout } from '../types';
 
 // ---- Palette (§3 colour tokens) -------------------------------------------
 
@@ -95,6 +83,7 @@ const TICK_LENGTH = 7;
 const PLAYHEAD_WIDTH = 2;
 const GHOST_ALPHA = 0.45;
 const GHOST_LABEL_ALPHA = 0.85;
+const SEAM_ALPHA = 0.5;
 const DOT_CHAR = '·';
 const MIN_LABEL_HEIGHT = 10;
 const MIN_LABEL_WIDTH = 26;
@@ -122,8 +111,8 @@ export interface BlockRect {
 export interface GhostPreview {
   /** Left edge in px. */
   x: number;
-  /** Vertical centre of the target slot. */
-  centerY: number;
+  /** Slot the preview snaps to (integer = natural row, x.5 = black-key border). */
+  slotKey: number;
   isBlack: boolean;
   hand: Hand;
   /** Prospective label, e.g. `F#4`. */
@@ -136,6 +125,8 @@ export interface SheetRenderModel {
   notes: readonly NoteSpan[];
   charLayout: readonly CharLayout[];
   subLanes: ReadonlyMap<string, SubLaneAssignment>;
+  /** Dynamic row bands; drives every vertical position and the canvas height (SPEC-v2 A.3). */
+  vLayout: VerticalLayout;
   selectedId: string | null;
   ghost: GhostPreview | null;
   /** Cursor position for the "STRETCH LYRIC" badge, or null when hidden. */
@@ -149,15 +140,15 @@ export interface SheetRenderModel {
 
 /**
  * Rectangle of a note block: x/w from the note, y/h from its row band or
- * overlap sub-lane (§6.1 slot centre, §6.4 stacking).
+ * black-key stack in the dynamic layout (SPEC-v2 A.5). Height is always 24px.
  */
 export function noteBlockRect(
   note: Pick<NoteSpan, 'midi' | 'x' | 'width'>,
   sub: SubLaneAssignment | undefined,
+  vLayout: VerticalLayout,
 ): BlockRect {
-  const slot = slotForPitchClass(pitchClassFromMidi(note.midi));
-  const lane = subLaneRect(slot.centerY, sub?.subLane ?? 0, sub?.subLaneCount ?? 1);
-  return { x: note.x, y: lane.y, w: note.width, h: lane.h };
+  const block = slotBlockY(slotKeyForMidi(note.midi), sub?.subLane ?? 0, vLayout);
+  return { x: note.x, y: block.y, w: note.width, h: block.h };
 }
 
 // ---- HiDPI sizing -----------------------------------------------------------
@@ -191,17 +182,19 @@ export function fitCanvas(canvas: HTMLCanvasElement, cssWidth: number, cssHeight
 /** Paints the full sheet for `model` into a context prepared by fitCanvas. */
 export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
   const w = model.cssWidth;
+  const h = model.vLayout.canvasHeight;
   const p = model.palette;
 
   ctx.save();
-  ctx.clearRect(0, 0, w, CANVAS_HEIGHT);
+  ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = p.bgSurface;
-  ctx.fillRect(0, 0, w, CANVAS_HEIGHT);
+  ctx.fillRect(0, 0, w, h);
 
-  drawRowZebra(ctx, w, p);
-  drawGridLines(ctx, w, p);
-  drawGutter(ctx, p);
-  drawDivider(ctx, w, p);
+  drawRowZebra(ctx, w, p, model.vLayout);
+  drawSeams(ctx, w, p, model.vLayout);
+  drawGridLines(ctx, w, p, model.vLayout);
+  drawGutter(ctx, p, model.vLayout);
+  drawDivider(ctx, w, p, model.vLayout);
   drawLyricStrip(ctx, model);
   drawNotes(ctx, model);
   drawGhost(ctx, model);
@@ -211,64 +204,76 @@ export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   ctx.restore();
 }
 
-function drawRowZebra(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
+function drawRowZebra(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
   ctx.fillStyle = p.bgSubtle;
-  for (let row = 0; row < ROW_COUNT; row++) {
-    if (row % 2 === 1) {
-      ctx.fillRect(0, row * ROW_HEIGHT, width, ROW_HEIGHT);
+  for (const band of vLayout.rows) {
+    if (band.row % 2 === 1) {
+      ctx.fillRect(0, band.top, width, band.height);
     }
   }
 }
 
-function drawGridLines(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
+/** Expanded sharp seams get a faint band so the extra height reads as one border. */
+function drawSeams(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
+  for (const band of vLayout.rows) {
+    if (band.seamAfterHeight <= 0) continue;
+    ctx.save();
+    ctx.globalAlpha = SEAM_ALPHA;
+    ctx.fillStyle = p.bgSubtle;
+    ctx.fillRect(0, band.top + band.height, width, band.seamAfterHeight);
+    ctx.restore();
+  }
+}
+
+function drawGridLines(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
   ctx.strokeStyle = p.gridLine;
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (let row = 1; row < ROW_COUNT; row++) {
-    const y = row * ROW_HEIGHT + 0.5;
+  for (let row = 0; row < ROW_COUNT - 1; row++) {
+    const y = vLayout.rows[row].borderAfterY + 0.5;
     ctx.moveTo(GUTTER_W, y);
     ctx.lineTo(width, y);
   }
   ctx.stroke();
 }
 
-/** Gutter: row labels C..B, black-key border ticks, and the gutter separator. */
-function drawGutter(ctx: CanvasRenderingContext2D, p: Palette): void {
+/** Gutter: row labels C..B centred on their bands, black-key border ticks, and the gutter separator. */
+function drawGutter(ctx: CanvasRenderingContext2D, p: Palette, vLayout: VerticalLayout): void {
   ctx.strokeStyle = p.gridLine;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(GUTTER_W + 0.5, 0);
-  ctx.lineTo(GUTTER_W + 0.5, GRID_HEIGHT);
+  ctx.lineTo(GUTTER_W + 0.5, vLayout.gridHeight);
   ctx.stroke();
 
   ctx.font = GUTTER_FONT;
   ctx.fillStyle = p.inkPrimary;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  for (let row = 0; row < ROW_COUNT; row++) {
-    ctx.fillText(ROW_NAMES[row], GUTTER_W / 2, row * ROW_HEIGHT + ROW_HEIGHT / 2);
+  for (const band of vLayout.rows) {
+    ctx.fillText(ROW_NAMES[band.row], GUTTER_W / 2, band.top + band.height / 2);
   }
 
   ctx.strokeStyle = p.inkPrimary;
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (const row of SHARP_AFTER_ROWS) {
-    const y = (row + 1) * ROW_HEIGHT + 0.5;
+    const y = vLayout.rows[row].borderAfterY + 0.5;
     ctx.moveTo(GUTTER_W - TICK_LENGTH, y);
     ctx.lineTo(GUTTER_W, y);
   }
   ctx.stroke();
 }
 
-function drawDivider(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
+function drawDivider(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
   ctx.fillStyle = p.inkPrimary;
-  ctx.fillRect(0, LYRIC_STRIP_Y - DIVIDER_HEIGHT / 2, width, DIVIDER_HEIGHT);
+  ctx.fillRect(0, vLayout.lyricStripY - DIVIDER_HEIGHT / 2, width, DIVIDER_HEIGHT);
 }
 
 /** Lyric characters at their layout x, with centred `·` dots across stretched gaps. */
 function drawLyricStrip(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
   const p = model.palette;
-  const midY = LYRIC_STRIP_Y + LYRIC_STRIP_HEIGHT / 2;
+  const midY = model.vLayout.lyricStripY + LYRIC_STRIP_HEIGHT / 2;
 
   ctx.font = LYRIC_FONT;
   ctx.textBaseline = 'middle';
@@ -303,7 +308,7 @@ function drawNotes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
   let selected: { note: NoteSpan; rect: BlockRect } | null = null;
 
   for (const note of model.notes) {
-    const rect = noteBlockRect(note, model.subLanes.get(note.id));
+    const rect = noteBlockRect(note, model.subLanes.get(note.id), model.vLayout);
     const isBlack = isBlackKey(note.midi);
 
     // Hard offset shadow (2px 2px 0px ink), then the block with a 1.5px ink border.
@@ -358,11 +363,11 @@ function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
   const g = model.ghost;
   if (!g) return;
   const p = model.palette;
-  const band = subLaneRect(g.centerY, 0, 1);
+  const block = slotBlockY(g.slotKey, 0, model.vLayout);
 
   ctx.save();
   ctx.globalAlpha = GHOST_ALPHA;
-  roundRectPath(ctx, g.x, band.y, DEFAULT_NOTE_WIDTH, band.h, NOTE_RADIUS);
+  roundRectPath(ctx, g.x, block.y, DEFAULT_NOTE_WIDTH, block.h, NOTE_RADIUS);
   ctx.fillStyle = noteFill(p, g.isBlack, g.hand);
   ctx.fill();
   ctx.restore();
@@ -371,7 +376,7 @@ function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
   ctx.setLineDash([4, 3]);
   ctx.lineWidth = 1;
   ctx.strokeStyle = p.inkMuted;
-  roundRectPath(ctx, g.x, band.y, DEFAULT_NOTE_WIDTH, band.h, NOTE_RADIUS);
+  roundRectPath(ctx, g.x, block.y, DEFAULT_NOTE_WIDTH, block.h, NOTE_RADIUS);
   ctx.stroke();
   ctx.restore();
 
@@ -381,14 +386,14 @@ function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
   ctx.fillStyle = labelInk(p, g.isBlack);
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(g.label, g.x + LABEL_PADDING_X, band.y + band.h / 2);
+  ctx.fillText(g.label, g.x + LABEL_PADDING_X, block.y + block.h / 2);
   ctx.restore();
 }
 
 function drawPlayhead(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
   if (model.playheadX === null) return;
   ctx.fillStyle = model.palette.accent;
-  ctx.fillRect(model.playheadX - PLAYHEAD_WIDTH / 2, 0, PLAYHEAD_WIDTH, CANVAS_HEIGHT);
+  ctx.fillRect(model.playheadX - PLAYHEAD_WIDTH / 2, 0, PLAYHEAD_WIDTH, model.vLayout.canvasHeight);
 }
 
 function drawStretchBadge(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
@@ -400,7 +405,7 @@ function drawStretchBadge(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   const height = 18;
   const width = ctx.measureText(STRETCH_BADGE_TEXT).width + 16;
   const x = clamp(b.x + 12, 2, Math.max(2, model.cssWidth - width - 2));
-  const y = clamp(b.y - 26, 2, Math.max(2, CANVAS_HEIGHT - height - 2));
+  const y = clamp(b.y - 26, 2, Math.max(2, model.vLayout.canvasHeight - height - 2));
 
   roundRectPath(ctx, x, y, width, height, height / 2);
   ctx.fillStyle = p.bgSurface;
