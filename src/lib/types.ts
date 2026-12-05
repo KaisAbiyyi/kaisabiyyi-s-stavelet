@@ -27,6 +27,11 @@ export interface NoteSpan {
    * via Ctrl+Resize. Used to shrink or remove the stretch cleanly when resizing back or deleting.
    */
   stretchAnchor?: number;
+  /**
+   * Chord name of the note stack this note belongs to, e.g. `Gm` or `C/G`, set when a guitar tab
+   * is converted. Every note of the stack carries it; the lane draws it once per x position.
+   */
+  chord?: string;
 }
 
 /** Playability assessment of one simultaneous note cluster (SPEC-v3 §3, §6.3). */

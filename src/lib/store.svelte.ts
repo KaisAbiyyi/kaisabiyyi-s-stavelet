@@ -86,9 +86,9 @@ function isFiniteNumber(value: unknown): value is number {
 
 function parseNote(raw: unknown): NoteSpan | null {
   if (!isRecord(raw)) return null;
-  const { id, midi, x, width, accidental, hand } = raw;
+  const { id, midi, x, width, accidental, hand, chord } = raw;
   if (typeof id !== 'string' || !isFiniteNumber(midi) || !isFiniteNumber(x) || !isFiniteNumber(width)) return null;
-  return {
+  const note: NoteSpan = {
     id,
     midi: clampMidi(midi),
     x: Math.max(CONTENT_X, x),
@@ -96,6 +96,8 @@ function parseNote(raw: unknown): NoteSpan | null {
     accidental: accidental === 'flat' ? 'flat' : 'sharp',
     hand: hand === 'LH' ? 'LH' : 'RH',
   };
+  if (typeof chord === 'string' && chord !== '') note.chord = chord;
+  return note;
 }
 
 function parseLine(raw: unknown): SheetLine | null {
@@ -487,6 +489,7 @@ class SongStore {
           width: Math.max(MIN_NOTE_WIDTH, s.width),
           accidental: s.accidental,
           hand: s.hand,
+          ...(s.chord ? { chord: s.chord } : {}),
         });
       }
       this.endEdit(true);
@@ -504,6 +507,7 @@ class SongStore {
         width: Math.max(MIN_NOTE_WIDTH, s.width),
         accidental: s.accidental,
         hand: s.hand,
+        ...(s.chord ? { chord: s.chord } : {}),
       })),
     };
     this.beginEdit();

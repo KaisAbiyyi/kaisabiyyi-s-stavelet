@@ -1,6 +1,7 @@
 // Keyline — HiDPI Canvas 2D renderer for one lyric-line sheet (SPEC.md §3, §6.1, §6.3, §6.4, §7; SPEC-v2 A.6; SPEC-v3 §5.2, §6.4).
 // Pure painting: the controller supplies geometry and interaction state; this file draws only.
 
+import { chordLabelsForNotes } from '../chords';
 import {
   DIVIDER_HEIGHT,
   GUTTER_W,
@@ -158,6 +159,9 @@ const BADGE_FONT = "600 9px 'JetBrains Mono', ui-monospace, monospace";
 const HAND_BADGE_FONT = "700 8px 'JetBrains Mono', ui-monospace, monospace";
 const MEASURE_LABEL_FONT = "600 9px 'JetBrains Mono', ui-monospace, monospace";
 const PILL_FONT = "700 8px 'JetBrains Mono', ui-monospace, monospace";
+/** Chord names above the lyric (drawn in the top 14px of the lyric strip). */
+const CHORD_FONT = "700 10px 'JetBrains Mono', ui-monospace, monospace";
+const CHORD_LABEL_TOP = 2;
 
 // ---- Public model -----------------------------------------------------------
 
@@ -270,6 +274,7 @@ export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   drawGutter(ctx, p, model.vLayout);
   drawDivider(ctx, w, p, model.vLayout);
   drawLyricStrip(ctx, model);
+  drawChordLabels(ctx, model);
   drawNotes(ctx, model);
   drawImpossibleBoxes(ctx, model);
   drawDifficultyPills(ctx, model);
@@ -423,6 +428,23 @@ function drawLyricStrip(ctx: CanvasRenderingContext2D, model: SheetRenderModel):
         ctx.fillText(DOT_CHAR, dx, midY);
       }
     }
+  }
+}
+
+/**
+ * Chord names along the top of the lyric strip, one per stack, at the stack's x (SPEC-v3 §6.4 keeps
+ * the status band for measures and difficulty, so the chords sit below the grid, above the lyric).
+ */
+function drawChordLabels(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const labels = chordLabelsForNotes(model.notes);
+  if (labels.length === 0) return;
+  const p = model.palette;
+  ctx.font = CHORD_FONT;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = p.inkPrimary;
+  for (const label of labels) {
+    ctx.fillText(label.name, label.x, model.vLayout.lyricStripY + CHORD_LABEL_TOP);
   }
 }
 

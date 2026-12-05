@@ -300,6 +300,7 @@
       width: n.width,
       accidental: n.accidental,
       hand: n.hand,
+      ...(n.chord ? { chord: n.chord } : {}),
     }));
   }
 

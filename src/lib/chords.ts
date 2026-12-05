@@ -1,7 +1,7 @@
 // Keyline — automatic chord naming for a set of simultaneous notes. Pure module: no DOM or Svelte imports.
 
 import { pitchClassFromMidi, pitchClassLabel } from './music';
-import type { AccidentalPref } from './types';
+import type { AccidentalPref, NoteSpan } from './types';
 
 interface ChordType {
   /** Appended to the root name, e.g. `m` for C minor. */
@@ -61,6 +61,20 @@ export function detectChord(midis: readonly number[], accidental: AccidentalPref
     }
   }
   return best?.name ?? null;
+}
+
+/**
+ * One label per chord position on a lane: the chord names carried by notes, de-duplicated by x
+ * (a stack of notes shares one x and one label), sorted left to right.
+ */
+export function chordLabelsForNotes(notes: readonly Pick<NoteSpan, 'x' | 'chord'>[]): Array<{ x: number; name: string }> {
+  const byX = new Map<number, string>();
+  for (const note of notes) {
+    if (!note.chord) continue;
+    const key = Math.round(note.x);
+    if (!byX.has(key)) byX.set(key, note.chord);
+  }
+  return [...byX.entries()].map(([x, name]) => ({ x, name })).sort((a, b) => a.x - b.x);
 }
 
 /**

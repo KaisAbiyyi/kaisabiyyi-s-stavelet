@@ -227,6 +227,8 @@ export interface ParsedTabNote {
   stringNumber: number;
   fret: number;
   col: number;
+  /** Chord name of this note's column, when the column is a recognised chord. */
+  chord?: string;
 }
 
 /** A column that holds two or more notes, with the chord name detected from them. */
@@ -458,7 +460,13 @@ export function parseAsciiTab(text: string, options: TabParseOptions): TabParseR
   const chords: TabChord[] = [];
   for (const [col, group] of byColumn) {
     if (group.length < 2) continue;
-    chords.push({ x: xOfCol(col), name: detectChord(group.map((n) => n.midi), options.accidental) });
+    const name = detectChord(group.map((n) => n.midi), options.accidental);
+    chords.push({ x: xOfCol(col), name });
+    if (name === null) continue;
+    // A stack shares one x, so every note carries the name. Spread notes would repeat the label
+    // at each x, so only the leftmost one carries it.
+    const carriers = chordStack ? group : [group.reduce((a, b) => (b.x < a.x ? b : a))];
+    for (const note of carriers) note.chord = name;
   }
   chords.sort((a, b) => a.x - b.x);
 
