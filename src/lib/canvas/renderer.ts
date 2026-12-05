@@ -127,6 +127,8 @@ const NOTE_HARD_SHADOW = 2;
 const NOTE_BORDER_WIDTH = 1.5;
 const SELECTION_GAP = 3;
 const SELECTION_WIDTH = 2;
+/** Fill opacity of a selected note that is not the active one. */
+const SELECTED_TINT_ALPHA = 0.22;
 const TICK_LENGTH = 7;
 const PLAYHEAD_WIDTH = 2;
 const GHOST_ALPHA = 0.45;
@@ -207,8 +209,10 @@ export interface SheetRenderModel {
   subLanes: ReadonlyMap<string, SubLaneAssignment>;
   /** Dynamic row bands; drives every vertical position and the canvas height (SPEC-v2 A.3). */
   vLayout: VerticalLayout;
-  /** Ids of the selected notes; each one gets the selection outline. */
+  /** Ids of the selected notes. Other selected notes get a tint; the active one gets the outline. */
   selectedIds: ReadonlySet<string>;
+  /** The active (last-selected) note: the only one with the selection outline, or null. */
+  activeId: string | null;
   /** Rectangle of a shift-drag selection in progress, or null. */
   marquee: MarqueeRect | null;
   ghost: GhostPreview | null;
@@ -489,11 +493,20 @@ function drawNotes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
     ctx.strokeStyle = p.inkPrimary;
     ctx.stroke();
 
+    // Selected but not active: a light tint only, so the outline marks the one active note.
+    if (model.selectedIds.has(note.id) && note.id !== model.activeId) {
+      roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, NOTE_RADIUS);
+      ctx.globalAlpha = SELECTED_TINT_ALPHA;
+      ctx.fillStyle = p.accent;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
     const showBadge = rect.w >= HAND_BADGE_MIN_BLOCK_W;
     drawNoteLabel(ctx, p, note, rect, isBlack, showBadge);
     if (showBadge) drawHandBadge(ctx, p, note, rect);
 
-    if (model.selectedIds.has(note.id)) {
+    if (note.id === model.activeId) {
       selected = { note, rect };
     }
   }

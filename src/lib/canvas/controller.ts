@@ -331,6 +331,8 @@ export class SheetController {
       subLanes: layout.subLanes,
       vLayout: layout.vLayout,
       selectedIds: new Set(this.host.getSelectedIds()),
+      // The active note is the last one selected, the same note the inspector and the piano inserter follow.
+      activeId: this.host.getSelectedIds()[this.host.getSelectedIds().length - 1] ?? null,
       marquee: this.marquee,
       ghost: this.ghostFor(line, layout),
       stretchBadge: this.badgeFor(line, layout),
