@@ -5,6 +5,7 @@
 import { playNote, resumeAudio } from '../audio';
 import {
   CANVAS_HEIGHT,
+  CONTENT_X,
   GUTTER_W,
   HEADER_BAND_H,
   assignSubLanes,
@@ -48,6 +49,7 @@ import {
   noteBlockRect,
   readPalette,
   type GhostPreview,
+  type MarqueeRect,
   type Palette,
   type Point,
   type SheetRenderModel,
@@ -68,8 +70,12 @@ export interface LaneHost {
   getActiveOctave(): number;
   /** Hand for a new note at this pitch: the Auto rule for `midi`, or the fixed RH/LH choice (SPEC-v3 §6.2). */
   getActiveHand(midi: number): Hand;
-  /** Reports the selected note's id, or null when the selection clears, so the lane inspector can follow it. */
-  onSelectionChange?(noteId: string | null): void;
+  /** Ids of the selected notes on this line; empty when nothing on this line is selected. */
+  getSelectedIds(): readonly string[];
+  /** Replaces the selection on this line. An empty list clears it. */
+  setSelectedIds(ids: string[]): void;
+  /** Reports the sheet x of every grid press, so a paste can land where the user last pressed. */
+  onPointerX?(x: number): void;
   getActiveAccidental(): AccidentalPref;
   /** Active rhythmic snap division (SPEC-v3 §5.1). Move, resize and placement snap to it unless Alt is held. */
   getSnapDivision(): SnapDivision;
@@ -94,6 +100,13 @@ interface MoveGesture {
   kind: 'move';
   noteId: string;
   grabOffsetX: number;
+  /**
+   * Notes that move together. When the grab is on a note of a multi-selection this is the whole
+   * selection, and they move in time only; otherwise it is the grabbed note alone, which also moves in pitch.
+   */
+  group: Array<{ id: string; startX: number }>;
+  /** x of the grabbed note when the drag started. */
+  primaryStartX: number;
   changed: boolean;
 }
 
@@ -107,16 +120,22 @@ interface ResizeGesture {
   changed: boolean;
 }
 
-type Gesture = MoveGesture | ResizeGesture;
+/** A shift-drag rectangle that selects notes. It changes the selection only, never the notes. */
+interface MarqueeGesture {
+  kind: 'marquee';
+  origin: Point;
+  current: Point;
+  /** The selection before the drag, which the rectangle adds to. */
+  base: readonly string[];
+}
+
+type Gesture = MoveGesture | ResizeGesture | MarqueeGesture;
 
 interface WheelSession {
   noteId: string;
   changed: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
 }
-
-/** Only one lane can own a note selection, so keyboard shortcuts act on one lane. */
-let selectionOwner: SheetController | null = null;
 
 function makeNoteId(): string {
   const c = globalThis.crypto;
@@ -137,6 +156,16 @@ function cursorFor(hit: Hit, p: Point, gridHeight: number): string {
   return 'default';
 }
 
+/** The rectangle spanned by two corners, whichever way round they are. */
+function rectBetween(a: Point, b: Point): MarqueeRect {
+  return {
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    w: Math.abs(a.x - b.x),
+    h: Math.abs(a.y - b.y),
+  };
+}
+
 export class SheetController {
   private readonly canvas: HTMLCanvasElement;
   private readonly host: LaneHost;
@@ -146,8 +175,9 @@ export class SheetController {
   private cssHeight = CANVAS_HEIGHT;
   /** Row bands held still while a move gesture runs, so rows never jitter mid-drag (SPEC-v2 A.7). */
   private frozenVLayout: VerticalLayout | null = null;
-  private selectedId: string | null = null;
   private gesture: Gesture | null = null;
+  /** Rectangle of the marquee in progress, drawn over the notes. */
+  private marquee: MarqueeRect | null = null;
   private pointer: Point | null = null;
   private ctrlHeld = false;
   private playheadX: number | null = null;
@@ -208,7 +238,6 @@ export class SheetController {
     window.removeEventListener('blur', this.handleWindowBlur);
     this.endGesture();
     this.finishWheel();
-    if (selectionOwner === this) selectionOwner = null;
   }
 
   // ---- Public API ---------------------------------------------------------
@@ -225,37 +254,29 @@ export class SheetController {
     this.draw();
   }
 
-  getSelectedId(): string | null {
-    return this.selectedId;
-  }
-
   /** Drops the selection without touching notes. */
   clearSelection(): void {
-    const had = this.selectedId !== null;
-    this.selectedId = null;
-    if (selectionOwner === this) selectionOwner = null;
-    if (had) {
-      this.host.onSelectionChange?.(null);
-      this.draw();
-    }
+    if (this.host.getSelectedIds().length === 0) return;
+    this.setSelection([]);
+    this.draw();
   }
 
-  /** Removes the selected note. Returns false when nothing is selected. */
+  /** Removes every selected note. Returns false when none of this line's notes is selected. */
   deleteSelected(): boolean {
     const line = this.host.getLine();
-    const id = this.selectedId;
-    if (id === null || !line.notes.some((n) => n.id === id)) return false;
+    const ids = this.selectedIdsOnLine(line);
+    if (ids.length === 0) return false;
     this.beginAction();
-    // Removes the note and, when it was the last note owning a lyric stretch, the stretch too (SPEC-v3 §4.2).
-    removeNoteWithStretchCleanup(line, id, this.measure);
-    this.setSelection(null);
+    // Each removal also drops its lyric stretch when that note was the last one owning it (SPEC-v3 §4.2).
+    for (const id of ids) removeNoteWithStretchCleanup(line, id, this.measure);
+    this.setSelection([]);
     this.host.endEdit(true);
     this.commit();
     return true;
   }
 
   /**
-   * Keyboard shortcuts for the selected note (§7): Delete/Backspace, ArrowUp/Down,
+   * Keyboard shortcuts for the selected notes (§7): Delete/Backspace, ArrowUp/Down,
    * A (sharp/flat), H (hand). Returns true when the key was handled.
    * Ignores keys typed into inputs and keys with Ctrl/Cmd/Alt (those belong to the app).
    */
@@ -308,7 +329,8 @@ export class SheetController {
       charLayout: layout.charLayout,
       subLanes: layout.subLanes,
       vLayout: layout.vLayout,
-      selectedId: this.selectedId,
+      selectedIds: new Set(this.host.getSelectedIds()),
+      marquee: this.marquee,
       ghost: this.ghostFor(line, layout),
       stretchBadge: this.badgeFor(line, layout),
       playheadX: this.playheadX,
@@ -376,23 +398,25 @@ export class SheetController {
 
   // ---- Selection and undo grouping ----------------------------------------
 
-  private setSelection(id: string | null): void {
-    if (id === null) {
-      this.selectedId = null;
-      if (selectionOwner === this) selectionOwner = null;
-      this.host.onSelectionChange?.(null);
-      return;
-    }
-    if (selectionOwner && selectionOwner !== this) selectionOwner.clearSelection();
-    selectionOwner = this;
-    this.selectedId = id;
-    this.host.onSelectionChange?.(id);
+  private setSelection(ids: string[]): void {
+    this.host.setSelectedIds(ids);
   }
 
-  private selectedNote(): NoteSpan | null {
-    if (this.selectedId === null) return null;
-    const id = this.selectedId;
-    return this.host.getLine().notes.find((n) => n.id === id) ?? null;
+  private isSelected(id: string): boolean {
+    return this.host.getSelectedIds().includes(id);
+  }
+
+  /** Selected ids that exist on this line, in line order. */
+  private selectedIdsOnLine(line: SheetLine): string[] {
+    const selected = new Set(this.host.getSelectedIds());
+    return line.notes.filter((n) => selected.has(n.id)).map((n) => n.id);
+  }
+
+  /** The selected notes of this line, in line order. */
+  private selectedNotes(): NoteSpan[] {
+    const line = this.host.getLine();
+    const selected = new Set(this.host.getSelectedIds());
+    return line.notes.filter((n) => selected.has(n.id));
   }
 
   /** Opens an undo step, first closing any open wheel step. */
@@ -412,7 +436,9 @@ export class SheetController {
     if (!g) return;
     this.gesture = null;
     this.frozenVLayout = null;
-    this.host.endEdit(g.changed);
+    this.marquee = null;
+    // A marquee opened no undo step, because it changes only the selection.
+    if (g.kind !== 'marquee') this.host.endEdit(g.changed);
   }
 
   private startWheel(noteId: string): WheelSession {
@@ -475,18 +501,31 @@ export class SheetController {
     const layout = this.computeLayout(line);
     // The status band above row C holds only difficulty pills, so clicks there place nothing.
     if (p.x < GUTTER_W || p.y < HEADER_BAND_H || p.y >= layout.vLayout.gridHeight) {
-      this.setSelection(null);
+      this.setSelection([]);
       this.draw();
       return;
     }
 
+    this.host.onPointerX?.(snapX(p.x, this.host.getSnapDivision(), e.altKey));
     const hit = this.hitTest(p, line, layout);
 
     if (hit.kind !== 'empty') {
       const note = line.notes.find((n) => n.id === hit.noteId);
       if (!note) return;
 
-      this.setSelection(note.id);
+      // Shift-click adds or removes one note from the selection, and places nothing.
+      if (e.shiftKey && hit.kind === 'body') {
+        const ids = [...this.host.getSelectedIds()];
+        const at = ids.indexOf(note.id);
+        if (at >= 0) ids.splice(at, 1);
+        else ids.push(note.id);
+        this.setSelection(ids);
+        this.draw();
+        return;
+      }
+
+      // A resize drag works on its own note; a move drag keeps a multi-selection together.
+      if (hit.kind === 'edge' || !this.isSelected(note.id)) this.setSelection([note.id]);
       this.host.beginEdit();
       this.canvas.setPointerCapture(e.pointerId);
 
@@ -504,9 +543,28 @@ export class SheetController {
       } else {
         playNote(note.midi);
         this.frozenVLayout = layout.vLayout;
-        this.gesture = { kind: 'move', noteId: note.id, grabOffsetX: p.x - note.x, changed: false };
+        const selected = this.selectedNotes();
+        const group = selected.length > 1 && selected.some((n) => n.id === note.id)
+          ? selected.map((n) => ({ id: n.id, startX: n.x }))
+          : [{ id: note.id, startX: note.x }];
+        this.gesture = {
+          kind: 'move',
+          noteId: note.id,
+          grabOffsetX: p.x - note.x,
+          group,
+          primaryStartX: note.x,
+          changed: false,
+        };
         this.canvas.style.cursor = 'grabbing';
       }
+      this.draw();
+      return;
+    }
+
+    // Shift-drag on empty grid: a marquee that adds the notes it touches to the selection.
+    if (e.shiftKey) {
+      this.gesture = { kind: 'marquee', origin: p, current: p, base: [...this.host.getSelectedIds()] };
+      this.canvas.setPointerCapture(e.pointerId);
       this.draw();
       return;
     }
@@ -526,10 +584,17 @@ export class SheetController {
     this.host.beginEdit();
     this.frozenVLayout = layout.vLayout;
     line.notes.push(note);
-    this.setSelection(note.id);
+    this.setSelection([note.id]);
     this.canvas.setPointerCapture(e.pointerId);
     playNote(midi);
-    this.gesture = { kind: 'move', noteId: note.id, grabOffsetX: 0, changed: true };
+    this.gesture = {
+      kind: 'move',
+      noteId: note.id,
+      grabOffsetX: 0,
+      group: [{ id: note.id, startX: note.x }],
+      primaryStartX: note.x,
+      changed: true,
+    };
     this.canvas.style.cursor = 'grabbing';
     this.commit();
   };
@@ -585,6 +650,11 @@ export class SheetController {
   private applyGesture(p: Point): void {
     const g = this.gesture;
     if (!g) return;
+    if (g.kind === 'marquee') {
+      this.applyMarquee(g, p);
+      return;
+    }
+
     const line = this.host.getLine();
     const note = line.notes.find((n) => n.id === g.noteId);
     if (!note) {
@@ -598,12 +668,24 @@ export class SheetController {
       // The frozen layout is used here, so the pitch under the pointer does not shift while dragging.
       const layout = this.computeLayout(line);
       const nextX = snapX(p.x - g.grabOffsetX, this.host.getSnapDivision(), this.altHeld);
-      const nextMidi = withPitchClass(note.midi, yToPitchSlotInLayout(p.y, layout.vLayout).pitchClass);
-      if (nextX !== note.x || nextMidi !== note.midi) g.changed = true;
-      note.x = nextX;
-      if (nextMidi !== note.midi) {
-        note.midi = nextMidi;
-        playNote(nextMidi);
+      if (g.group.length > 1) {
+        // A multi-selection moves in time only, keeping its spacing and pitches.
+        const delta = nextX - g.primaryStartX;
+        for (const entry of g.group) {
+          const member = line.notes.find((n) => n.id === entry.id);
+          if (!member) continue;
+          const x = Math.max(CONTENT_X, entry.startX + delta);
+          if (x !== member.x) g.changed = true;
+          member.x = x;
+        }
+      } else {
+        const nextMidi = withPitchClass(note.midi, yToPitchSlotInLayout(p.y, layout.vLayout).pitchClass);
+        if (nextX !== note.x || nextMidi !== note.midi) g.changed = true;
+        note.x = nextX;
+        if (nextMidi !== note.midi) {
+          note.midi = nextMidi;
+          playNote(nextMidi);
+        }
       }
     } else {
       const dx = p.x - g.startX;
@@ -632,6 +714,26 @@ export class SheetController {
     }
 
     this.commit();
+  }
+
+  /** Selects the notes the marquee touches, added to the selection from before the drag. */
+  private applyMarquee(g: MarqueeGesture, p: Point): void {
+    g.current = p;
+    const rect = rectBetween(g.origin, p);
+    this.marquee = rect;
+    const line = this.host.getLine();
+    const layout = this.computeLayout(line);
+    const hits: string[] = [];
+    for (const note of line.notes) {
+      const r = noteBlockRect(note, layout.subLanes.get(note.id), layout.vLayout);
+      const touches = r.x < rect.x + rect.w && r.x + r.w > rect.x && r.y < rect.y + rect.h && r.y + r.h > rect.y;
+      if (touches) hits.push(note.id);
+    }
+    const next = [...new Set([...g.base, ...hits])];
+    const current = this.host.getSelectedIds();
+    const same = next.length === current.length && next.every((id, i) => id === current[i]);
+    if (!same) this.setSelection(next);
+    this.draw();
   }
 
   // ---- Wheel ----------------------------------------------------------------
@@ -666,38 +768,46 @@ export class SheetController {
 
   // ---- Keyboard ---------------------------------------------------------------
 
-  /** Moves the selected note by whole octaves. Used by the ArrowUp/ArrowDown keys and the lane inspector. */
+  /** Moves the selected notes by whole octaves. Used by the ArrowUp/ArrowDown keys and the lane inspector. */
   shiftSelectedOctave(delta: number): boolean {
-    const note = this.selectedNote();
-    if (!note) return false;
-    const next = shiftOctave(note.midi, delta);
-    if (next !== note.midi) {
-      this.beginAction();
-      note.midi = next;
-      playNote(next);
-      this.host.endEdit(true);
-      this.commit();
+    const notes = this.selectedNotes();
+    if (notes.length === 0) return false;
+    this.beginAction();
+    let changed = false;
+    for (const note of notes) {
+      const next = shiftOctave(note.midi, delta);
+      if (next !== note.midi) {
+        note.midi = next;
+        changed = true;
+      }
     }
+    if (changed) playNote(notes[notes.length - 1].midi);
+    this.host.endEdit(changed);
+    if (changed) this.commit();
     return true;
   }
 
-  /** Switches the selected black key between sharp and flat. Used by the A key and the lane inspector. */
+  /** Switches the selected black keys between sharp and flat. Used by the A key and the lane inspector. */
   toggleSelectedAccidental(): boolean {
-    const note = this.selectedNote();
-    if (!note || !isBlackKey(note.midi)) return false;
+    const notes = this.selectedNotes().filter((n) => isBlackKey(n.midi));
+    if (notes.length === 0) return false;
     this.beginAction();
-    note.accidental = note.accidental === 'sharp' ? 'flat' : 'sharp';
+    for (const note of notes) {
+      note.accidental = note.accidental === 'sharp' ? 'flat' : 'sharp';
+    }
     this.host.endEdit(true);
     this.commit();
     return true;
   }
 
-  /** Switches the selected note between RH and LH. Used by the H key and the lane inspector. */
+  /** Sets every selected note to the opposite hand of the last selected one. Used by the H key and the lane inspector. */
   toggleSelectedHand(): boolean {
-    const note = this.selectedNote();
-    if (!note) return false;
+    const notes = this.selectedNotes();
+    if (notes.length === 0) return false;
+    const primary = notes[notes.length - 1];
+    const target: Hand = primary.hand === 'RH' ? 'LH' : 'RH';
     this.beginAction();
-    note.hand = note.hand === 'RH' ? 'LH' : 'RH';
+    for (const note of notes) note.hand = target;
     this.host.endEdit(true);
     this.commit();
     return true;
@@ -705,7 +815,8 @@ export class SheetController {
 
   private readonly handleWindowKeyDown = (e: KeyboardEvent): void => {
     this.syncCtrl(e);
-    if (selectionOwner !== this) return;
+    // Only the lane that holds the selection reacts to its keys.
+    if (this.selectedIdsOnLine(this.host.getLine()).length === 0) return;
     if (this.handleKeyDown(e)) e.preventDefault();
   };
 

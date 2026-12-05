@@ -1,6 +1,15 @@
 // Keyline — Svelte 5 rune store: song state, undo, persistence, JSON import/export, demo song, playback (SPEC.md §5, §9; SPEC-v3 §4.2, §8).
 
-import { CONTENT_X, DEFAULT_NOTE_WIDTH, DOWNSTREAM_TOLERANCE, MIN_NOTE_WIDTH, buildCharLayout, createLyricMeasurer, removeNoteWithStretchCleanup } from './layout';
+import {
+  CONTENT_X,
+  DEFAULT_NOTE_WIDTH,
+  DOWNSTREAM_TOLERANCE,
+  MIN_NOTE_WIDTH,
+  buildCharLayout,
+  createLyricMeasurer,
+  remapStretches,
+  removeNoteWithStretchCleanup,
+} from './layout';
 import type { TextMeasurer } from './layout';
 import { clamp, clampMidi, snapWidth, snapX } from './music';
 import { handForMidi } from './guitar';
@@ -34,6 +43,19 @@ export const DEFAULT_OCTAVE = 4;
 
 /** Gap in px between a note placed from the piano and the note before it. */
 const PIANO_PLACE_GAP_PX = 20;
+
+/** A copied note: its midi and style, and its x relative to the leftmost copied note. */
+interface ClipboardNote {
+  dx: number;
+  midi: number;
+  width: number;
+  accidental: AccidentalPref;
+  hand: Hand;
+  chord?: string;
+}
+
+/** App-wide note clipboard (Ctrl+C / Ctrl+V). It keeps copies across lines. */
+let noteClipboard: ClipboardNote[] = [];
 
 /** Tabs of the floating studio dock (SPEC-v3 §8.1). */
 export type DockTab = 'piano' | 'guitar' | 'lyrics';
@@ -252,9 +274,13 @@ class SongStore {
   activeOctave = $state(DEFAULT_OCTAVE);
   /** Hand for new notes. Auto assigns by pitch (SPEC-v3 §6.2); RH and LH fix it (SPEC-v3 §8.3). */
   handMode = $state<HandAssignMode>('auto');
-  /** Note selected on the sheet, so the lane inspector and the piano can follow it (SPEC-v3 §8.2, §8.3). */
+  /** Notes selected on one sheet line. The lane inspector and the piano follow the selection (SPEC-v3 §8.2, §8.3). */
   selectedLineId = $state<string | null>(null);
+  selectedNoteIds = $state<string[]>([]);
+  /** The last selected note: the one the piano highlights and the inspector edits. */
   selectedNoteId = $state<string | null>(null);
+  /** Sheet x of the last press on a lane grid, where a paste lands. Null until the first press. */
+  private pasteX: number | null = null;
   activeAccidental = $state<AccidentalPref>('sharp');
   /** Rhythmic snap for move, resize and placement (SPEC-v3 §5.1). Default 1/4 = 20px sixteenth grid. */
   snapDivision = $state<SnapDivision>('1/4');
@@ -325,7 +351,11 @@ class SongStore {
       beginEdit: () => this.beginEdit(),
       endEdit: (changed) => this.endEdit(changed),
       onChange: () => this.markDirty(),
-      onSelectionChange: (noteId) => this.setSelectedNote(lineId, noteId),
+      getSelectedIds: () => (this.selectedLineId === lineId ? this.selectedNoteIds : []),
+      setSelectedIds: (ids) => this.setSelectedNotes(lineId, ids),
+      onPointerX: (x) => {
+        this.pasteX = x;
+      },
     };
   }
 
@@ -354,9 +384,10 @@ class SongStore {
       if (!existing) {
         return { id: newId('line-'), text: rowText, stretches: {}, notes: [] };
       }
-      existing.text = rowText;
-      for (const key of Object.keys(existing.stretches)) {
-        if (Number(key) >= rowText.length) delete existing.stretches[Number(key)];
+      // Stretches follow their words through the edit (SPEC-v3 §4.1); unchanged text keeps them as they are.
+      if (existing.text !== rowText) {
+        existing.stretches = remapStretches(existing.text, existing.stretches, rowText);
+        existing.text = rowText;
       }
       return existing;
     });
@@ -558,15 +589,84 @@ class SongStore {
     return this.handMode === 'auto' ? handForMidi(midi) : this.handMode;
   }
 
-  /** Records the note selected on a lane. Clearing only applies when that lane owns the selection. */
-  setSelectedNote(lineId: string, noteId: string | null): void {
-    if (noteId !== null) {
+  /**
+   * Replaces the selection. Notes are selected on one line at a time, so selecting on another line
+   * replaces it. An empty list clears the selection, but only when this line owns it.
+   */
+  setSelectedNotes(lineId: string, ids: readonly string[]): void {
+    if (ids.length > 0) {
       this.selectedLineId = lineId;
-      this.selectedNoteId = noteId;
+      this.selectedNoteIds = [...ids];
+      this.selectedNoteId = ids[ids.length - 1];
     } else if (this.selectedLineId === lineId) {
       this.selectedLineId = null;
+      this.selectedNoteIds = [];
       this.selectedNoteId = null;
     }
+  }
+
+  /** Selects every note on the active line (Ctrl+A). Returns false when there is nothing to select. */
+  selectAllNotes(): boolean {
+    const line = this.findLine(this.activeLineId ?? '') ?? this.song.lines[0];
+    if (!line || line.notes.length === 0) return false;
+    this.setSelectedNotes(line.id, line.notes.map((n) => n.id));
+    return true;
+  }
+
+  /** Copies the selected notes to the note clipboard (Ctrl+C). Returns false when nothing is selected. */
+  copySelectedNotes(): boolean {
+    const line = this.findLine(this.selectedLineId ?? '');
+    if (!line || this.selectedNoteIds.length === 0) return false;
+    const picked = line.notes.filter((n) => this.selectedNoteIds.includes(n.id));
+    if (picked.length === 0) return false;
+    const origin = picked.reduce((min, n) => Math.min(min, n.x), Number.POSITIVE_INFINITY);
+    noteClipboard = picked
+      .map((n) => ({
+        dx: n.x - origin,
+        midi: n.midi,
+        width: n.width,
+        accidental: n.accidental,
+        hand: n.hand,
+        ...(n.chord ? { chord: n.chord } : {}),
+      }))
+      .sort((a, b) => a.dx - b.dx);
+    return true;
+  }
+
+  /**
+   * Pastes the clipboard notes onto the active line (Ctrl+V). The block starts at the last grid
+   * press when there is one, otherwise after the last note. The pasted notes become the selection.
+   * One undo step.
+   */
+  pasteNotes(): boolean {
+    if (noteClipboard.length === 0) return false;
+    const target = this.findLine(this.activeLineId ?? '') ?? this.song.lines[0];
+    if (!target) return false;
+
+    const division = this.snapDivision;
+    let base = CONTENT_X;
+    if (this.pasteX !== null) {
+      base = snapX(this.pasteX, division, false);
+    } else if (target.notes.length > 0) {
+      const right = target.notes.reduce((max, n) => Math.max(max, n.x + n.width), 0);
+      base = snapX(right + PIANO_PLACE_GAP_PX, division, false);
+    }
+
+    const created: NoteSpan[] = noteClipboard.map((c) => ({
+      id: newId('n-'),
+      midi: clampMidi(c.midi),
+      x: Math.max(CONTENT_X, base + c.dx),
+      width: Math.max(MIN_NOTE_WIDTH, c.width),
+      accidental: c.accidental,
+      hand: c.hand,
+      ...(c.chord ? { chord: c.chord } : {}),
+    }));
+
+    this.beginEdit();
+    target.notes.push(...created);
+    this.endEdit(true);
+    this.setSelectedNotes(target.id, created.map((n) => n.id));
+    return true;
   }
 
   setSnapDivision(division: SnapDivision): void {

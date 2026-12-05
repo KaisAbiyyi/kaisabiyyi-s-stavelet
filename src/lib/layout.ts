@@ -127,6 +127,100 @@ export function stretchDotXs(entry: CharLayout): number[] {
   return xs;
 }
 
+// ---- Stretches bound to words -----------------------------------------------
+
+interface WordSpan {
+  start: number;
+  word: string;
+}
+
+function wordSpans(text: string): WordSpan[] {
+  const out: WordSpan[] = [];
+  const re = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) out.push({ start: match.index, word: match[0] });
+  return out;
+}
+
+/**
+ * For each old word, the index of the new word it maps to, or -1. Words are matched by longest
+ * common subsequence, so inserting or deleting words elsewhere keeps the rest on their words. A
+ * word that was only edited keeps its place when the word there is also unmatched.
+ */
+function matchWords(a: readonly string[], b: readonly string[]): number[] {
+  const n = a.length;
+  const m = b.length;
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const map = new Array<number>(n).fill(-1);
+  const used = new Array<boolean>(m).fill(false);
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      map[i] = j;
+      used[j] = true;
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  for (let k = 0; k < n; k++) {
+    if (map[k] < 0 && k < m && !used[k]) {
+      map[k] = k;
+      used[k] = true;
+    }
+  }
+  return map;
+}
+
+/**
+ * Carries lyric stretches over to an edited lyric (SPEC-v3 §4.1). A stretch belongs to the word
+ * before its gap, so when the text changes it moves with that word instead of keeping its character
+ * index. A stretch whose word was removed is dropped.
+ */
+export function remapStretches(
+  oldText: string,
+  oldStretches: Readonly<Record<number, number>>,
+  newText: string,
+): Record<number, number> {
+  const oldWords = wordSpans(oldText);
+  const newWords = wordSpans(newText);
+  const map = matchWords(
+    oldWords.map((w) => w.word),
+    newWords.map((w) => w.word),
+  );
+  const out: Record<number, number> = {};
+  for (const [keyText, px] of Object.entries(oldStretches)) {
+    const key = Number(keyText);
+    if (!Number.isInteger(key) || key < 0 || key >= oldText.length || !(px > 0)) continue;
+
+    // The owning word starts at or before the gap's character (a gap can sit on the space after a word).
+    let owner = -1;
+    for (let i = 0; i < oldWords.length; i++) {
+      if (oldWords[i].start <= key) owner = i;
+      else break;
+    }
+    if (owner < 0) continue;
+
+    const target = map[owner];
+    if (target < 0) continue;
+    const offset = key - oldWords[owner].start;
+    const nextStart = target + 1 < newWords.length ? newWords[target + 1].start : newText.length;
+    const newKey = Math.min(newWords[target].start + offset, nextStart - 1);
+    if (newKey < 0) continue;
+    out[newKey] = (out[newKey] ?? 0) + px;
+  }
+  return out;
+}
+
 // ---- Resize hit testing and math (§6.3) ------------------------------------
 
 /** True when localX is within RESIZE_HANDLE_PX of the note's right edge. */

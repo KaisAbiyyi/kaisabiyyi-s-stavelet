@@ -25,8 +25,12 @@
   });
 
   /** The note selected on this lane, for the inspector bar. */
+  /** Number of selected notes on this lane (0 when the selection is on another lane). */
+  const selectedCount = $derived(store.selectedLineId === lineId ? store.selectedNoteIds.length : 0);
+
+  /** The inspected note: the single selected note, not a multi-selection. */
   const selected = $derived.by(() => {
-    if (!line || store.selectedLineId !== lineId || store.selectedNoteId === null) return null;
+    if (!line || selectedCount !== 1 || store.selectedNoteId === null) return null;
     return line.notes.find((n) => n.id === store.selectedNoteId) ?? null;
   });
 
@@ -136,6 +140,14 @@
       </button>
       <button type="button" class="lane-btn danger" onclick={() => controller?.deleteSelected()}>
         Delete {midiLabel(selected.midi, selected.accidental)} · {formatBeatDuration(selected.width)}
+      </button>
+    </div>
+  {:else if selectedCount > 1}
+    <div class="inspector" role="group" aria-label="Selected notes">
+      <span class="note-chip mono">{selectedCount} notes</span>
+      <button type="button" class="lane-btn" onclick={() => controller?.toggleSelectedHand()}>Swap RH / LH</button>
+      <button type="button" class="lane-btn danger" onclick={() => controller?.deleteSelected()}>
+        Delete {selectedCount} notes
       </button>
     </div>
   {/if}

@@ -191,6 +191,14 @@ export interface GhostPreview {
   label: string;
 }
 
+/** A rectangle in sheet px: the marquee of a shift-drag selection. */
+export interface MarqueeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface SheetRenderModel {
   /** CSS width of the canvas in px. */
   cssWidth: number;
@@ -199,7 +207,10 @@ export interface SheetRenderModel {
   subLanes: ReadonlyMap<string, SubLaneAssignment>;
   /** Dynamic row bands; drives every vertical position and the canvas height (SPEC-v2 A.3). */
   vLayout: VerticalLayout;
-  selectedId: string | null;
+  /** Ids of the selected notes; each one gets the selection outline. */
+  selectedIds: ReadonlySet<string>;
+  /** Rectangle of a shift-drag selection in progress, or null. */
+  marquee: MarqueeRect | null;
   ghost: GhostPreview | null;
   /** Cursor position for the "STRETCH LYRIC" badge, or null when hidden. */
   stretchBadge: Point | null;
@@ -280,6 +291,7 @@ export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   drawDifficultyPills(ctx, model);
   drawGhost(ctx, model);
   drawPlayhead(ctx, model);
+  drawMarquee(ctx, model);
   drawStretchBadge(ctx, model);
 
   ctx.restore();
@@ -481,7 +493,7 @@ function drawNotes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
     drawNoteLabel(ctx, p, note, rect, isBlack, showBadge);
     if (showBadge) drawHandBadge(ctx, p, note, rect);
 
-    if (note.id === model.selectedId) {
+    if (model.selectedIds.has(note.id)) {
       selected = { note, rect };
     }
   }
@@ -597,6 +609,23 @@ function drawDifficultyPills(ctx: CanvasRenderingContext2D, model: SheetRenderMo
     ctx.fillStyle = colours.ink;
     ctx.fillText(a.badge, x + PILL_PAD_X, y + PILL_H / 2 + 0.5);
   }
+}
+
+/** Dashed box of a shift-drag selection, drawn over the notes. */
+function drawMarquee(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const m = model.marquee;
+  if (!m || (m.w === 0 && m.h === 0)) return;
+  const p = model.palette;
+  ctx.save();
+  ctx.globalAlpha = 0.12;
+  ctx.fillStyle = p.inkPrimary;
+  ctx.fillRect(m.x, m.y, m.w, m.h);
+  ctx.globalAlpha = 1;
+  ctx.setLineDash([4, 3]);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = p.inkPrimary;
+  ctx.strokeRect(m.x + 0.5, m.y + 0.5, m.w, m.h);
+  ctx.restore();
 }
 
 function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {

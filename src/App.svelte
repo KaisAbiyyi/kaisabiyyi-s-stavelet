@@ -39,6 +39,19 @@
       return;
     }
 
+    // Note clipboard and select-all (SPEC-v3 §4): handled only when there is something to act on.
+    if (modifier && !event.altKey && !event.shiftKey) {
+      const key = event.key.toLowerCase();
+      const handled =
+        (key === 'a' && store.selectAllNotes()) ||
+        (key === 'c' && store.copySelectedNotes()) ||
+        (key === 'v' && store.pasteNotes());
+      if (handled) {
+        event.preventDefault();
+        return;
+      }
+    }
+
     if (event.key === ' ' && !modifier && !event.altKey && !isActivatable(event.target)) {
       event.preventDefault();
       togglePlay();
