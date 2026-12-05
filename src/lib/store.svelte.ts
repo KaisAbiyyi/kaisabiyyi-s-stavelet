@@ -3,7 +3,7 @@
 import { CONTENT_X, DEFAULT_NOTE_WIDTH, MIN_NOTE_WIDTH, buildCharLayout, createLyricMeasurer } from './layout';
 import { clamp, clampMidi } from './music';
 import type { LaneHost } from './canvas/controller';
-import type { AccidentalPref, Hand, NoteSpan, SheetLine, SongProject } from './types';
+import type { AccidentalPref, Hand, NoteSpan, SheetLine, SnapDivision, SongProject } from './types';
 
 // ---- Constants --------------------------------------------------------------
 
@@ -212,6 +212,8 @@ class SongStore {
   activeOctave = $state(DEFAULT_OCTAVE);
   activeHand = $state<Hand>('RH');
   activeAccidental = $state<AccidentalPref>('sharp');
+  /** Rhythmic snap step for move, resize and placement (SPEC-v3 §5.1). Default 1/4 = 20px sixteenth grid. */
+  activeSnap = $state<SnapDivision>('1/4');
   activeLineId = $state<string | null>(null);
   playing = $state(false);
   playhead = $state<PlayheadState | null>(null);
@@ -269,6 +271,7 @@ class SongStore {
       getActiveOctave: () => this.activeOctave,
       getActiveHand: () => this.activeHand,
       getActiveAccidental: () => this.activeAccidental,
+      getSnapDivision: () => this.activeSnap,
       beginEdit: () => this.beginEdit(),
       endEdit: (changed) => this.endEdit(changed),
       onChange: () => this.markDirty(),
@@ -381,6 +384,10 @@ class SongStore {
 
   setActiveHand(hand: Hand): void {
     this.activeHand = hand;
+  }
+
+  setActiveSnap(division: SnapDivision): void {
+    this.activeSnap = division;
   }
 
   setActiveAccidental(accidental: AccidentalPref): void {

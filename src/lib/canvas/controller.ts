@@ -5,30 +5,40 @@
 import { playNote, resumeAudio } from '../audio';
 import {
   CANVAS_HEIGHT,
-  CONTENT_X,
-  DEFAULT_NOTE_WIDTH,
   GUTTER_W,
+  HEADER_BAND_H,
   assignSubLanes,
   buildCharLayout,
   computeCanvasWidth,
   computeStretchResize,
   computeVerticalLayout,
   createLyricMeasurer,
-  findAnchorCharIndex,
   isOnResizeHandle,
-  normalResizeWidth,
+  removeNoteWithStretchCleanup,
+  resolveStretchAnchor,
   snapshotDownstream,
   type StretchResizeStart,
   type TextMeasurer,
   yToPitchSlotInLayout,
 } from '../layout';
-import { isBlackKey, midiForSlot, midiLabel, shiftOctave, withPitchClass } from '../music';
+import { analyzeLinePlayability } from '../ergonomics';
+import {
+  isBlackKey,
+  midiForSlot,
+  midiLabel,
+  shiftOctave,
+  snapStepPx,
+  snapWidth,
+  snapX,
+  withPitchClass,
+} from '../music';
 import type {
   AccidentalPref,
   CharLayout,
   Hand,
   NoteSpan,
   SheetLine,
+  SnapDivision,
   SubLaneAssignment,
   VerticalLayout,
 } from '../types';
@@ -46,6 +56,9 @@ import {
 /** Idle time after the last wheel tick before the octave-scroll undo step is closed. */
 const WHEEL_SESSION_MS = 350;
 
+/** Width of a newly created note: an eighth note (1/2 beat), or the snap step when that is wider (SPEC-v3 §5.2). */
+const NOTE_CREATE_MIN_WIDTH = 40;
+
 /** Services the controller needs from the surrounding app (store, toolbar state). */
 export interface LaneHost {
   /** The live line object. The controller mutates it in place. */
@@ -55,6 +68,8 @@ export interface LaneHost {
   getActiveOctave(): number;
   getActiveHand(): Hand;
   getActiveAccidental(): AccidentalPref;
+  /** Active rhythmic snap division (SPEC-v3 §5.1). Move, resize and placement snap to it unless Alt is held. */
+  getSnapDivision(): SnapDivision;
   /** Opens one undo step before a mutation. */
   beginEdit(): void;
   /** Closes the undo step. `changed` is false when nothing was modified, so the step can be discarded. */
@@ -115,7 +130,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 function cursorFor(hit: Hit, p: Point, gridHeight: number): string {
   if (hit.kind === 'edge') return 'ew-resize';
   if (hit.kind === 'body') return 'grab';
-  if (p.y < gridHeight && p.x >= GUTTER_W) return 'crosshair';
+  if (p.y >= HEADER_BAND_H && p.y < gridHeight && p.x >= GUTTER_W) return 'crosshair';
   return 'default';
 }
 
@@ -134,6 +149,8 @@ export class SheetController {
   private ctrlHeld = false;
   private playheadX: number | null = null;
   private wheel: WheelSession | null = null;
+  /** Alt held: rhythmic snapping is bypassed for the current move, resize or placement (SPEC-v3 §5.1). */
+  private altHeld = false;
   private attached = false;
 
   constructor(canvas: HTMLCanvasElement, host: LaneHost) {
@@ -220,10 +237,11 @@ export class SheetController {
   /** Removes the selected note. Returns false when nothing is selected. */
   deleteSelected(): boolean {
     const line = this.host.getLine();
-    const index = line.notes.findIndex((n) => n.id === this.selectedId);
-    if (index < 0) return false;
+    const id = this.selectedId;
+    if (id === null || !line.notes.some((n) => n.id === id)) return false;
     this.beginAction();
-    line.notes.splice(index, 1);
+    // Removes the note and, when it was the last note owning a lyric stretch, the stretch too (SPEC-v3 §4.2).
+    removeNoteWithStretchCleanup(line, id, this.measure);
     this.setSelection(null);
     this.host.endEdit(true);
     this.commit();
@@ -289,6 +307,8 @@ export class SheetController {
       stretchBadge: this.badgeFor(line, layout),
       playheadX: this.playheadX,
       palette: this.palette,
+      snapStepPx: snapStepPx(this.host.getSnapDivision()),
+      assessments: analyzeLinePlayability(line.notes),
     };
 
     const ctx = fitCanvas(this.canvas, layout.canvasWidth, layout.vLayout.canvasHeight);
@@ -297,13 +317,16 @@ export class SheetController {
 
   private ghostFor(line: SheetLine, layout: LaneLayout): GhostPreview | null {
     const p = this.pointer;
-    if (!p || this.gesture !== null || p.y >= layout.vLayout.gridHeight || p.x < GUTTER_W) return null;
+    if (!p || this.gesture !== null || p.y < HEADER_BAND_H || p.y >= layout.vLayout.gridHeight || p.x < GUTTER_W) {
+      return null;
+    }
     if (this.hitTest(p, line, layout).kind !== 'empty') return null;
 
     const slot = yToPitchSlotInLayout(p.y, layout.vLayout);
     const midi = midiForSlot(slot, this.host.getActiveOctave());
     return {
-      x: Math.max(CONTENT_X, p.x),
+      x: snapX(p.x, this.host.getSnapDivision(), this.altHeld),
+      width: this.creationWidth(),
       slotKey: slot.slotKey,
       isBlack: slot.isBlack,
       hand: this.host.getActiveHand(),
@@ -412,9 +435,16 @@ export class SheetController {
     };
   }
 
+  /** Width for a new note: 40px, or the active snap step when that is wider (SPEC-v3 §5.2). */
+  private creationWidth(): number {
+    return Math.max(NOTE_CREATE_MIN_WIDTH, snapStepPx(this.host.getSnapDivision()));
+  }
+
   private snapshotStretch(line: SheetLine, note: NoteSpan, layout: LaneLayout): StretchResizeStart {
     const startRight = note.x + note.width;
-    const anchorIndex = findAnchorCharIndex(layout.charLayout, startRight);
+    // The owned gap is remembered on the note, so later shrinks and deletes target the same character (SPEC-v3 §4.1).
+    const anchorIndex = resolveStretchAnchor(line, note, layout.charLayout);
+    if (anchorIndex >= 0) note.stretchAnchor = anchorIndex;
     return {
       startWidth: note.width,
       anchorIndex,
@@ -426,6 +456,7 @@ export class SheetController {
   private readonly handlePointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return;
     this.ctrlHeld = e.ctrlKey || e.metaKey;
+    this.altHeld = e.altKey;
     this.finishWheel();
     void resumeAudio();
 
@@ -434,7 +465,8 @@ export class SheetController {
 
     const line = this.host.getLine();
     const layout = this.computeLayout(line);
-    if (p.x < GUTTER_W || p.y >= layout.vLayout.gridHeight) {
+    // The status band above row C holds only difficulty pills, so clicks there place nothing.
+    if (p.x < GUTTER_W || p.y < HEADER_BAND_H || p.y >= layout.vLayout.gridHeight) {
       this.setSelection(null);
       this.draw();
       return;
@@ -477,8 +509,8 @@ export class SheetController {
     const note: NoteSpan = {
       id: makeNoteId(),
       midi,
-      x: Math.max(CONTENT_X, p.x),
-      width: DEFAULT_NOTE_WIDTH,
+      x: snapX(p.x, this.host.getSnapDivision(), e.altKey),
+      width: this.creationWidth(),
       accidental: this.host.getActiveAccidental(),
       hand: this.host.getActiveHand(),
     };
@@ -496,6 +528,7 @@ export class SheetController {
 
   private readonly handlePointerMove = (e: PointerEvent): void => {
     this.ctrlHeld = e.ctrlKey || e.metaKey;
+    this.altHeld = e.altKey;
     const p = this.localPoint(e);
     this.pointer = p;
 
@@ -508,8 +541,19 @@ export class SheetController {
     const layout = this.computeLayout(line);
     const hit = this.hitTest(p, line, layout);
     this.canvas.style.cursor = cursorFor(hit, p, layout.vLayout.gridHeight);
+    const tooltip = this.reasonAt(p, line);
+    if (this.canvas.title !== tooltip) this.canvas.title = tooltip;
     this.draw();
   };
+
+  /** Tooltip for the status band: the playability reason of the cluster under the pointer (SPEC-v3 §6.4). */
+  private reasonAt(p: Point, line: SheetLine): string {
+    if (p.y >= HEADER_BAND_H) return '';
+    for (const a of analyzeLinePlayability(line.notes)) {
+      if (p.x >= a.x && p.x <= a.rightX) return `${a.badge}: ${a.reason}`;
+    }
+    return '';
+  }
 
   private readonly handlePointerUp = (e: PointerEvent): void => {
     if (this.canvas.hasPointerCapture(e.pointerId)) {
@@ -525,6 +569,7 @@ export class SheetController {
     if (this.gesture) return;
     this.pointer = null;
     this.canvas.style.cursor = '';
+    this.canvas.title = '';
     this.draw();
   };
 
@@ -541,10 +586,10 @@ export class SheetController {
     }
 
     if (g.kind === 'move') {
-      // §7: move freely in X (min CONTENT_X); snap in Y, keeping the octave.
+      // §7 + SPEC-v3 §5.1: move in X on the rhythmic grid (Alt bypasses); snap in Y, keeping the octave.
       // The frozen layout is used here, so the pitch under the pointer does not shift while dragging.
       const layout = this.computeLayout(line);
-      const nextX = Math.max(CONTENT_X, p.x - g.grabOffsetX);
+      const nextX = snapX(p.x - g.grabOffsetX, this.host.getSnapDivision(), this.altHeld);
       const nextMidi = withPitchClass(note.midi, yToPitchSlotInLayout(p.y, layout.vLayout).pitchClass);
       if (nextX !== note.x || nextMidi !== note.midi) g.changed = true;
       note.x = nextX;
@@ -573,7 +618,8 @@ export class SheetController {
           if (nextX !== undefined) other.x = nextX;
         }
       } else {
-        note.width = normalResizeWidth(g.startWidth, dx);
+        // Plain resize snaps to the rhythmic grid; the Ctrl stretch path keeps exact px so the gap stays exact.
+        note.width = snapWidth(g.startWidth + dx, this.host.getSnapDivision(), this.altHeld);
       }
     }
 
@@ -657,12 +703,14 @@ export class SheetController {
   };
 
   private readonly handleWindowBlur = (): void => {
+    this.altHeld = false;
     if (!this.ctrlHeld) return;
     this.ctrlHeld = false;
     this.draw();
   };
 
   private syncCtrl(e: KeyboardEvent): void {
+    this.altHeld = e.altKey;
     const held = e.ctrlKey || e.metaKey;
     if (held === this.ctrlHeld) return;
     this.ctrlHeld = held;

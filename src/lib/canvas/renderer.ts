@@ -1,19 +1,36 @@
-// Keyline — HiDPI Canvas 2D renderer for one lyric-line sheet (SPEC.md §3, §6.1, §6.3, §6.4, §7; SPEC-v2 A.6).
+// Keyline — HiDPI Canvas 2D renderer for one lyric-line sheet (SPEC.md §3, §6.1, §6.3, §6.4, §7; SPEC-v2 A.6; SPEC-v3 §5.2, §6.4).
 // Pure painting: the controller supplies geometry and interaction state; this file draws only.
 
 import {
-  DEFAULT_NOTE_WIDTH,
   DIVIDER_HEIGHT,
   GUTTER_W,
+  HEADER_BAND_H,
   LYRIC_FONT,
   LYRIC_STRIP_HEIGHT,
   slotBlockY,
   stretchDotXs,
 } from '../layout';
-import { ROW_COUNT, SHARP_AFTER_ROWS, clamp, isBlackKey, midiLabel, slotKeyForMidi } from '../music';
-import type { CharLayout, Hand, NoteSpan, SubLaneAssignment, VerticalLayout } from '../types';
+import {
+  CONTENT_X,
+  PX_PER_BEAT,
+  ROW_COUNT,
+  SHARP_AFTER_ROWS,
+  clamp,
+  isBlackKey,
+  midiLabel,
+  slotKeyForMidi,
+} from '../music';
+import type {
+  CharLayout,
+  ChordAssessment,
+  DifficultyLevel,
+  Hand,
+  NoteSpan,
+  SubLaneAssignment,
+  VerticalLayout,
+} from '../types';
 
-// ---- Palette (§3 colour tokens) -------------------------------------------
+// ---- Palette (§3 colour tokens, SPEC-v3 §6.4) -----------------------------
 
 export interface Palette {
   bgSurface: string;
@@ -26,9 +43,19 @@ export interface Palette {
   noteWhiteLh: string;
   noteBlackRh: string;
   noteBlackLh: string;
+  rhBadge: string;
+  lhBadge: string;
+  diffEasyBg: string;
+  diffEasyInk: string;
+  diffMediumBg: string;
+  diffMediumInk: string;
+  diffHardBg: string;
+  diffHardInk: string;
+  diffImpossibleBg: string;
+  diffImpossibleInk: string;
 }
 
-/** Values from SPEC.md §3, used when a CSS custom property is not defined. */
+/** Values from SPEC.md §3 and SPEC-v3 §6.4, used when a CSS custom property is not defined. */
 export const DEFAULT_PALETTE: Palette = {
   bgSurface: '#FFFDF9',
   bgSubtle: '#EDEAE2',
@@ -37,9 +64,19 @@ export const DEFAULT_PALETTE: Palette = {
   gridLine: '#E2DDD3',
   accent: '#D97757',
   noteWhiteRh: '#FFFDF9',
-  noteWhiteLh: '#E9E4D8',
-  noteBlackRh: '#2B2A27',
-  noteBlackLh: '#57534E',
+  noteWhiteLh: '#DCE8F2',
+  noteBlackRh: '#262522',
+  noteBlackLh: '#243B53',
+  rhBadge: '#D97757',
+  lhBadge: '#336699',
+  diffEasyBg: '#E6F4EA',
+  diffEasyInk: '#1E6F3D',
+  diffMediumBg: '#E8F0FE',
+  diffMediumInk: '#1E40AF',
+  diffHardBg: '#FEF3C7',
+  diffHardInk: '#B45309',
+  diffImpossibleBg: '#DC2626',
+  diffImpossibleInk: '#FFFFFF',
 };
 
 const PALETTE_TOKENS: Record<keyof Palette, string> = {
@@ -53,11 +90,21 @@ const PALETTE_TOKENS: Record<keyof Palette, string> = {
   noteWhiteLh: '--note-white-lh',
   noteBlackRh: '--note-black-rh',
   noteBlackLh: '--note-black-lh',
+  rhBadge: '--rh-badge',
+  lhBadge: '--lh-badge',
+  diffEasyBg: '--diff-easy-bg',
+  diffEasyInk: '--diff-easy-ink',
+  diffMediumBg: '--diff-medium-bg',
+  diffMediumInk: '--diff-medium-ink',
+  diffHardBg: '--diff-hard-bg',
+  diffHardInk: '--diff-hard-ink',
+  diffImpossibleBg: '--diff-impossible-bg',
+  diffImpossibleInk: '--diff-impossible-ink',
 };
 
 /**
  * Resolves the colour tokens from the CSS custom properties in effect at `source`,
- * falling back to the SPEC §3 values for any token that is not defined.
+ * falling back to the spec values for any token that is not defined.
  */
 export function readPalette(source: Element): Palette {
   const style = getComputedStyle(source);
@@ -89,9 +136,28 @@ const MIN_LABEL_HEIGHT = 10;
 const MIN_LABEL_WIDTH = 26;
 const LABEL_PADDING_X = 5;
 
+/** Hand badge: a small R or L pill at the block's right edge (SPEC-v3 §6.4). */
+const HAND_BADGE_SIZE = 12;
+const HAND_BADGE_INSET = 4;
+/** Blocks narrower than this show no hand badge. */
+const HAND_BADGE_MIN_BLOCK_W = 34;
+
+/** Subdivision lines appear only when the snap step is at least this wide (§5.2). */
+const SUBDIVISION_MIN_PX = 20;
+const BAR_PX = 4 * PX_PER_BEAT;
+
+/** Difficulty pill height; pills sit at the bottom of the status band. */
+const PILL_H = 11;
+const PILL_PAD_X = 5;
+const IMPOSSIBLE_BOX_PAD = 3;
+const IMPOSSIBLE_BOX_WIDTH = 2;
+
 const GUTTER_FONT = "600 11px 'JetBrains Mono', ui-monospace, monospace";
 const NOTE_LABEL_FONT = "600 10px 'JetBrains Mono', ui-monospace, monospace";
 const BADGE_FONT = "600 9px 'JetBrains Mono', ui-monospace, monospace";
+const HAND_BADGE_FONT = "700 8px 'JetBrains Mono', ui-monospace, monospace";
+const MEASURE_LABEL_FONT = "600 9px 'JetBrains Mono', ui-monospace, monospace";
+const PILL_FONT = "700 8px 'JetBrains Mono', ui-monospace, monospace";
 
 // ---- Public model -----------------------------------------------------------
 
@@ -109,8 +175,10 @@ export interface BlockRect {
 
 /** Translucent preview of the note a click would create (§7 hover). */
 export interface GhostPreview {
-  /** Left edge in px. */
+  /** Left edge in px, already snapped. */
   x: number;
+  /** Width in px of the prospective note. */
+  width: number;
   /** Slot the preview snaps to (integer = natural row, x.5 = black-key border). */
   slotKey: number;
   isBlack: boolean;
@@ -134,6 +202,10 @@ export interface SheetRenderModel {
   /** Playhead X in sheet content coordinates, or null when not playing. */
   playheadX: number | null;
   palette: Palette;
+  /** Active rhythmic snap step in px (SPEC-v3 §5.1). Subdivision lines are drawn when >= 20px. */
+  snapStepPx: number;
+  /** Playability of each simultaneous cluster (SPEC-v3 §6.3). Drives the status band. */
+  assessments: readonly ChordAssessment[];
 }
 
 // ---- Geometry shared with the controller -----------------------------------
@@ -190,18 +262,30 @@ export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   ctx.fillStyle = p.bgSurface;
   ctx.fillRect(0, 0, w, h);
 
+  drawStatusBand(ctx, w, p);
   drawRowZebra(ctx, w, p, model.vLayout);
   drawSeams(ctx, w, p, model.vLayout);
+  drawRhythmGrid(ctx, model);
   drawGridLines(ctx, w, p, model.vLayout);
   drawGutter(ctx, p, model.vLayout);
   drawDivider(ctx, w, p, model.vLayout);
   drawLyricStrip(ctx, model);
   drawNotes(ctx, model);
+  drawImpossibleBoxes(ctx, model);
+  drawDifficultyPills(ctx, model);
   drawGhost(ctx, model);
   drawPlayhead(ctx, model);
   drawStretchBadge(ctx, model);
 
   ctx.restore();
+}
+
+/** The 22px status strip above row C. Measure numbers sit at its top, difficulty pills below them. */
+function drawStatusBand(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
+  ctx.fillStyle = p.bgSurface;
+  ctx.fillRect(0, 0, width, HEADER_BAND_H);
+  ctx.fillStyle = p.gridLine;
+  ctx.fillRect(0, HEADER_BAND_H - 1, width, 1);
 }
 
 function drawRowZebra(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
@@ -225,6 +309,54 @@ function drawSeams(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLa
   }
 }
 
+/** True when a distance from the origin falls on a whole beat. */
+function isOnBeat(rel: number): boolean {
+  return Math.abs(rel - Math.round(rel / PX_PER_BEAT) * PX_PER_BEAT) < 1e-6;
+}
+
+function fillVerticalLine(ctx: CanvasRenderingContext2D, x: number, top: number, bottom: number, lineWidth: number, color: string): void {
+  ctx.fillStyle = color;
+  ctx.fillRect(x - lineWidth / 2, top, lineWidth, bottom - top);
+}
+
+/**
+ * Rhythmic gridlines inside the note grid (SPEC-v3 §5.2), drawn before the notes:
+ *   - subdivision steps at the active snap (faint, skipped on beats, only when the step is >= 20px),
+ *   - every beat (80px, subtle),
+ *   - every bar of 4 beats (320px, stronger), labelled M1, M2, ... in the status band.
+ */
+function drawRhythmGrid(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const { cssWidth: width, vLayout, palette: p } = model;
+  const top = HEADER_BAND_H;
+  const bottom = vLayout.gridHeight;
+
+  if (model.snapStepPx >= SUBDIVISION_MIN_PX && model.snapStepPx < PX_PER_BEAT) {
+    const step = model.snapStepPx;
+    for (let i = 0; CONTENT_X + i * step <= width; i++) {
+      const rel = i * step;
+      if (isOnBeat(rel)) continue;
+      fillVerticalLine(ctx, CONTENT_X + rel, top, bottom, 1, 'rgba(31, 30, 28, 0.05)');
+    }
+  }
+
+  for (let beat = 0; CONTENT_X + beat * PX_PER_BEAT <= width; beat++) {
+    const x = CONTENT_X + beat * PX_PER_BEAT;
+    if (beat % 4 === 0) {
+      fillVerticalLine(ctx, x, top, bottom, 1.5, 'rgba(31, 30, 28, 0.24)');
+    } else {
+      fillVerticalLine(ctx, x, top, bottom, 1, 'rgba(31, 30, 28, 0.12)');
+    }
+  }
+
+  ctx.font = MEASURE_LABEL_FONT;
+  ctx.fillStyle = p.inkMuted;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  for (let bar = 0; CONTENT_X + bar * BAR_PX <= width; bar++) {
+    ctx.fillText(`M${bar + 1}`, CONTENT_X + bar * BAR_PX + 4, 2);
+  }
+}
+
 function drawGridLines(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
   ctx.strokeStyle = p.gridLine;
   ctx.lineWidth = 1;
@@ -242,7 +374,7 @@ function drawGutter(ctx: CanvasRenderingContext2D, p: Palette, vLayout: Vertical
   ctx.strokeStyle = p.gridLine;
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(GUTTER_W + 0.5, 0);
+  ctx.moveTo(GUTTER_W + 0.5, HEADER_BAND_H);
   ctx.lineTo(GUTTER_W + 0.5, vLayout.gridHeight);
   ctx.stroke();
 
@@ -323,7 +455,9 @@ function drawNotes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
     ctx.strokeStyle = p.inkPrimary;
     ctx.stroke();
 
-    drawNoteLabel(ctx, p, note, rect, isBlack);
+    const showBadge = rect.w >= HAND_BADGE_MIN_BLOCK_W;
+    drawNoteLabel(ctx, p, note, rect, isBlack, showBadge);
+    if (showBadge) drawHandBadge(ctx, p, note, rect);
 
     if (note.id === model.selectedId) {
       selected = { note, rect };
@@ -346,17 +480,101 @@ function drawNoteLabel(
   note: NoteSpan,
   rect: BlockRect,
   isBlack: boolean,
+  reserveBadge: boolean,
 ): void {
   if (rect.h < MIN_LABEL_HEIGHT || rect.w < MIN_LABEL_WIDTH) return;
 
   const text = midiLabel(note.midi, note.accidental);
   ctx.font = NOTE_LABEL_FONT;
-  if (ctx.measureText(text).width > rect.w - LABEL_PADDING_X * 2) return;
+  const reserve = reserveBadge ? HAND_BADGE_SIZE + HAND_BADGE_INSET * 2 : 0;
+  if (ctx.measureText(text).width > rect.w - LABEL_PADDING_X * 2 - reserve) return;
 
   ctx.fillStyle = labelInk(p, isBlack);
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillText(text, rect.x + LABEL_PADDING_X, rect.y + rect.h / 2);
+}
+
+/** Small R or L tag at the right edge of a block: terracotta for RH, cobalt-slate for LH (§6.4). */
+function drawHandBadge(ctx: CanvasRenderingContext2D, p: Palette, note: NoteSpan, rect: BlockRect): void {
+  const x = rect.x + rect.w - HAND_BADGE_SIZE - HAND_BADGE_INSET;
+  const y = rect.y + (rect.h - HAND_BADGE_SIZE) / 2;
+
+  roundRectPath(ctx, x, y, HAND_BADGE_SIZE, HAND_BADGE_SIZE, 3);
+  ctx.fillStyle = note.hand === 'RH' ? p.rhBadge : p.lhBadge;
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = p.inkPrimary;
+  ctx.stroke();
+
+  ctx.font = HAND_BADGE_FONT;
+  ctx.fillStyle = p.bgSurface;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(note.hand === 'RH' ? 'R' : 'L', x + HAND_BADGE_SIZE / 2, y + HAND_BADGE_SIZE / 2 + 0.5);
+}
+
+/** Dashed red frame around every note of an impossible cluster (SPEC-v3 §6.4). */
+function drawImpossibleBoxes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  for (const a of model.assessments) {
+    if (a.level !== 'impossible') continue;
+    const rects: BlockRect[] = [];
+    for (const note of model.notes) {
+      if (a.noteIds.includes(note.id)) {
+        rects.push(noteBlockRect(note, model.subLanes.get(note.id), model.vLayout));
+      }
+    }
+    if (rects.length === 0) continue;
+
+    const pad = IMPOSSIBLE_BOX_PAD;
+    const left = Math.min(...rects.map((r) => r.x)) - pad;
+    const top = Math.min(...rects.map((r) => r.y)) - pad;
+    const right = Math.max(...rects.map((r) => r.x + r.w)) + pad;
+    const bottom = Math.max(...rects.map((r) => r.y + r.h)) + pad;
+
+    ctx.save();
+    ctx.setLineDash([5, 3]);
+    ctx.lineWidth = IMPOSSIBLE_BOX_WIDTH;
+    ctx.strokeStyle = model.palette.diffImpossibleBg;
+    roundRectPath(ctx, left, top, right - left, bottom - top, NOTE_RADIUS + 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function pillColors(p: Palette, level: DifficultyLevel): { bg: string; ink: string; border: string } {
+  if (level === 'easy') return { bg: p.diffEasyBg, ink: p.diffEasyInk, border: p.diffEasyInk };
+  if (level === 'medium') return { bg: p.diffMediumBg, ink: p.diffMediumInk, border: p.diffMediumInk };
+  if (level === 'hard') return { bg: p.diffHardBg, ink: p.diffHardInk, border: p.diffHardInk };
+  return { bg: p.diffImpossibleBg, ink: p.diffImpossibleInk, border: p.diffImpossibleBg };
+}
+
+/**
+ * Difficulty pills along the bottom of the status band, one per simultaneous cluster,
+ * anchored at the cluster's left edge (SPEC-v3 §6.4).
+ */
+function drawDifficultyPills(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
+  const p = model.palette;
+  const y = HEADER_BAND_H - PILL_H - 1;
+
+  ctx.font = PILL_FONT;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  for (const a of model.assessments) {
+    const colours = pillColors(p, a.level);
+    const w = ctx.measureText(a.badge).width + PILL_PAD_X * 2;
+    const x = clamp(a.x, CONTENT_X, Math.max(CONTENT_X, model.cssWidth - w - 2));
+
+    roundRectPath(ctx, x, y, w, PILL_H, PILL_H / 2);
+    ctx.fillStyle = colours.bg;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = colours.border;
+    ctx.stroke();
+
+    ctx.fillStyle = colours.ink;
+    ctx.fillText(a.badge, x + PILL_PAD_X, y + PILL_H / 2 + 0.5);
+  }
 }
 
 function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
@@ -367,7 +585,7 @@ function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
 
   ctx.save();
   ctx.globalAlpha = GHOST_ALPHA;
-  roundRectPath(ctx, g.x, block.y, DEFAULT_NOTE_WIDTH, block.h, NOTE_RADIUS);
+  roundRectPath(ctx, g.x, block.y, g.width, block.h, NOTE_RADIUS);
   ctx.fillStyle = noteFill(p, g.isBlack, g.hand);
   ctx.fill();
   ctx.restore();
@@ -376,7 +594,7 @@ function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
   ctx.setLineDash([4, 3]);
   ctx.lineWidth = 1;
   ctx.strokeStyle = p.inkMuted;
-  roundRectPath(ctx, g.x, block.y, DEFAULT_NOTE_WIDTH, block.h, NOTE_RADIUS);
+  roundRectPath(ctx, g.x, block.y, g.width, block.h, NOTE_RADIUS);
   ctx.stroke();
   ctx.restore();
 

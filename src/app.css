@@ -13,10 +13,23 @@
   --ink-muted: #7C776E;
   --grid-line: #E2DDD3;
   --accent: #D97757;
+  /* Hand colours (SPEC-v3 §6.4). RH is warm ivory / espresso, LH is ice-slate / navy. */
   --note-white-rh: #FFFDF9;
-  --note-white-lh: #E9E4D8;
-  --note-black-rh: #2B2A27;
-  --note-black-lh: #57534E;
+  --note-white-lh: #DCE8F2;
+  --note-black-rh: #262522;
+  --note-black-lh: #243B53;
+  --rh-badge: #D97757;
+  --lh-badge: #336699;
+
+  /* Difficulty pills (SPEC-v3 §6.4). Fill and text pairs for the status band. */
+  --diff-easy-bg: #E6F4EA;
+  --diff-easy-ink: #1E6F3D;
+  --diff-medium-bg: #E8F0FE;
+  --diff-medium-ink: #1E40AF;
+  --diff-hard-bg: #FEF3C7;
+  --diff-hard-ink: #B45309;
+  --diff-impossible-bg: #DC2626;
+  --diff-impossible-ink: #FFFFFF;
 
   /* Typography (§3). */
   --font-ui: 'Plus Jakarta Sans', system-ui, sans-serif;

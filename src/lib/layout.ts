@@ -51,6 +51,9 @@ export const DOWNSTREAM_TOLERANCE = 2;
 /** Height available inside a row for note blocks: ROW_HEIGHT - 4 (24px). */
 export const NOTE_BAND_HEIGHT = ROW_HEIGHT - 4;
 
+/** Status strip above row C that carries the difficulty pills (SPEC-v3 §6.4). Never covers notes. */
+export const HEADER_BAND_H = 22;
+
 // ---- Dynamic vertical layout (SPEC-v2 A.2) ---------------------------------
 
 /** Fixed height of every note block; the monospace label always fits (SPEC-v2 A.1). */
@@ -416,7 +419,7 @@ export function computeVerticalLayout(subLanes: ReadonlyMap<string, SubLaneAssig
   }
 
   const rows: RowBand[] = [];
-  let y = 0;
+  let y = HEADER_BAND_H;
   for (let row = 0; row < ROW_COUNT; row++) {
     const lanes = natLanes[row];
     const height = lanes * SUB_LANE_STEP + 1;
