@@ -217,6 +217,7 @@ class SongStore {
   playhead = $state<PlayheadState | null>(null);
   lyricsOpen = $state(loadLyricsOpen());
   notice = $state<string | null>(null);
+  converterOpen = $state(false);
 
   private undoStack: UndoSnapshot[] = [];
   private pending: UndoSnapshot | null = null;
@@ -319,6 +320,59 @@ class SongStore {
   toggleLyrics(): void {
     this.lyricsOpen = !this.lyricsOpen;
     this.saveUi();
+  }
+
+  toggleConverter(): void {
+    this.converterOpen = !this.converterOpen;
+  }
+
+  /**
+   * Inserts converted tab notes (SPEC-v2 B.2). 'append' adds them after the notes of the active
+   * line as one undo step. 'newLine' creates a new lyric line for them; that step is not undoable.
+   */
+  insertNotes(specs: Array<Omit<NoteSpan, 'id'>>, mode: 'append' | 'newLine', labelText?: string): void {
+    if (specs.length === 0) return;
+    const minX = specs.reduce((min, s) => Math.min(min, s.x), Number.POSITIVE_INFINITY);
+
+    if (mode === 'append') {
+      const target = this.findLine(this.activeLineId ?? '') ?? this.song.lines[0];
+      if (!target) return;
+      const baseX =
+        target.notes.length > 0
+          ? target.notes.reduce((max, n) => Math.max(max, n.x + n.width), 0) + 20
+          : CONTENT_X;
+
+      this.beginEdit();
+      for (const s of specs) {
+        target.notes.push({
+          id: newId('n-'),
+          midi: clampMidi(s.midi),
+          x: baseX + (s.x - minX),
+          width: Math.max(MIN_NOTE_WIDTH, s.width),
+          accidental: s.accidental,
+          hand: s.hand,
+        });
+      }
+      this.endEdit(true);
+      return;
+    }
+
+    const line: SheetLine = {
+      id: newId('line-'),
+      text: labelText ?? 'Guitar tab',
+      stretches: {},
+      notes: specs.map((s) => ({
+        id: newId('n-'),
+        midi: clampMidi(s.midi),
+        x: CONTENT_X + (s.x - minX),
+        width: Math.max(MIN_NOTE_WIDTH, s.width),
+        accidental: s.accidental,
+        hand: s.hand,
+      })),
+    };
+    this.song.lines.push(line);
+    this.activeLineId = line.id;
+    this.markDirty();
   }
 
   setActiveOctave(octave: number): void {
