@@ -15,6 +15,7 @@ import {
   computeVerticalLayout,
   createLyricMeasurer,
   isOnResizeHandle,
+  normalResizeWidth,
   removeNoteWithStretchCleanup,
   resolveStretchAnchor,
   snapshotDownstream,
@@ -116,6 +117,8 @@ interface ResizeGesture {
   noteId: string;
   startX: number;
   startWidth: number;
+  /** The notes resized together: the whole selection when the grabbed note is in it, else just that note. */
+  group: ReadonlyArray<{ id: string; startWidth: number }>;
   /** Non-null when the drag started with Ctrl/Cmd held: the lyric stretch mode. */
   stretch: StretchResizeStart | null;
   changed: boolean;
@@ -545,18 +548,23 @@ export class SheetController {
         return;
       }
 
-      // A resize drag works on its own note; a move drag keeps a multi-selection together.
-      if (hit.kind === 'edge' || !this.isSelected(note.id)) this.setSelection([note.id]);
+      // Grabbing any selected note keeps the selection together (move or resize); anything else selects its own note.
+      if (!this.isSelected(note.id)) this.setSelection([note.id]);
       this.host.beginEdit();
       this.canvas.setPointerCapture(e.pointerId);
 
       if (hit.kind === 'edge') {
         const stretch = this.ctrlHeld ? this.snapshotStretch(line, note, layout) : null;
+        const selected = this.selectedNotes();
+        const group = selected.length > 1 && selected.some((n) => n.id === note.id)
+          ? selected.map((n) => ({ id: n.id, startWidth: n.width }))
+          : [{ id: note.id, startWidth: note.width }];
         this.gesture = {
           kind: 'resize',
           noteId: note.id,
           startX: p.x,
           startWidth: note.width,
+          group,
           stretch,
           changed: false,
         };
@@ -712,11 +720,19 @@ export class SheetController {
       const dx = p.x - g.startX;
       if (dx !== 0) g.changed = true;
 
+      // Every note in the resize group takes the same width change (the grabbed note sets the step).
+      const applyWidthDelta = (delta: number): void => {
+        for (const member of g.group) {
+          const target = line.notes.find((n) => n.id === member.id);
+          if (target) target.width = normalResizeWidth(member.startWidth, delta);
+        }
+      };
+
       if (g.stretch) {
-        // §6.3 Ctrl-resize: note width and the lyric gap at the anchor move together,
+        // §6.3 Ctrl-resize: the group's widths and the lyric gap at the anchor move together,
         // and every downstream note shifts by the same applied delta.
         const r = computeStretchResize(g.stretch, dx);
-        note.width = r.width;
+        applyWidthDelta(r.appliedDelta);
         if (r.stretchIndex >= 0) {
           if (r.stretch === null) {
             delete line.stretches[r.stretchIndex];
@@ -729,8 +745,9 @@ export class SheetController {
           if (nextX !== undefined) other.x = nextX;
         }
       } else {
-        // Plain resize snaps to the rhythmic grid; the Ctrl stretch path keeps exact px so the gap stays exact.
-        note.width = snapWidth(g.startWidth + dx, this.host.getSnapDivision(), this.altHeld);
+        // Plain resize snaps the grabbed note to the rhythmic grid; the group gets the same step. No lyric moves.
+        const snapped = snapWidth(g.startWidth + dx, this.host.getSnapDivision(), this.altHeld);
+        applyWidthDelta(snapped - g.startWidth);
       }
     }
 
