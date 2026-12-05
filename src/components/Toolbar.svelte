@@ -131,9 +131,9 @@
     <button
       type="button"
       class="btn"
-      class:btn-primary={store.converterOpen}
-      aria-pressed={store.converterOpen}
-      onclick={() => store.toggleConverter()}
+      class:btn-primary={store.dockOpen && store.dockTab === 'guitar'}
+      aria-pressed={store.dockOpen && store.dockTab === 'guitar'}
+      onclick={() => store.openDockTab('guitar')}
     >Tab → Piano</button>
   </div>
 

@@ -2,7 +2,7 @@
 
 import { CONTENT_X, DEFAULT_NOTE_WIDTH, DOWNSTREAM_TOLERANCE, MIN_NOTE_WIDTH, buildCharLayout, createLyricMeasurer, removeNoteWithStretchCleanup } from './layout';
 import type { TextMeasurer } from './layout';
-import { clamp, clampMidi } from './music';
+import { clamp, clampMidi, snapWidth, snapX } from './music';
 import { resumeAudio, startPlayback } from './audio';
 import type { LaneHost } from './canvas/controller';
 import type { AccidentalPref, Hand, NoteSpan, PlaybackHandle, SheetLine, SnapDivision, SongProject } from './types';
@@ -21,6 +21,9 @@ export const DEFAULT_BPM = 90;
 export const OCTAVE_MIN = 0;
 export const OCTAVE_MAX = 8;
 export const DEFAULT_OCTAVE = 4;
+
+/** Gap in px between a note placed from the piano and the note before it. */
+const PIANO_PLACE_GAP_PX = 20;
 
 /** Tabs of the floating studio dock (SPEC-v3 §8.1). */
 export type DockTab = 'piano' | 'guitar' | 'lyrics';
@@ -247,7 +250,6 @@ class SongStore {
   dockOpen = $state(initialUi.dockOpen);
   dockTab = $state<DockTab>(initialUi.dockTab);
   notice = $state<string | null>(null);
-  converterOpen = $state(false);
 
   private undoStack: UndoEntry[] = [];
   private pending: UndoSnapshot | null = null;
@@ -433,8 +435,11 @@ class SongStore {
     this.saveUi();
   }
 
-  toggleConverter(): void {
-    this.converterOpen = !this.converterOpen;
+  /** Opens the studio dock on one of its tabs (the toolbar's Tab button uses this). */
+  openDockTab(tab: DockTab): void {
+    this.dockOpen = true;
+    this.dockTab = tab;
+    this.saveUi();
   }
 
   /**
@@ -485,6 +490,35 @@ class SongStore {
     this.song.lines.push(line);
     this.activeLineId = line.id;
     this.endEdit(true, line.id);
+  }
+
+  /**
+   * Places one note from the piano keyboard (SPEC-v3 §8.2) on the active line: on the snap grid
+   * after the last note, or over the last note when `stack` is true. One undo step.
+   */
+  placeNote(midi: number, stack: boolean): boolean {
+    const line = this.findLine(this.activeLineId ?? '') ?? this.song.lines[0];
+    if (!line) return false;
+    const division = this.snapDivision;
+    const last = line.notes.reduce<NoteSpan | null>(
+      (best, n) => (best === null || n.x + n.width > best.x + best.width ? n : best),
+      null,
+    );
+    let x = CONTENT_X;
+    if (last !== null) {
+      x = stack ? last.x : snapX(last.x + last.width + PIANO_PLACE_GAP_PX, division);
+    }
+    this.beginEdit();
+    line.notes.push({
+      id: newId('n-'),
+      midi: clampMidi(midi),
+      x,
+      width: snapWidth(DEFAULT_NOTE_WIDTH, division),
+      accidental: this.activeAccidental,
+      hand: this.activeHand,
+    });
+    this.endEdit(true);
+    return true;
   }
 
   setActiveOctave(octave: number): void {

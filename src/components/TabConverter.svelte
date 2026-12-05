@@ -4,19 +4,26 @@
   import { clamp, isBlackKey, midiLabel } from '../lib/music';
   import {
     GUITAR_TUNINGS,
+    MAX_FRET,
+    MIN_FRET,
     fretToMidi,
     handForMidi,
+    inlayKind,
     parseAsciiTab,
     parseQuickNotation,
+    tuningNoteLabels,
     type TuningStrings,
   } from '../lib/guitar';
+  import { applyAutoHands } from '../lib/ergonomics';
   import { playNote, resumeAudio, startPlayback } from '../lib/audio';
   import type { Hand, NoteSpan, PlaybackHandle, SheetLine } from '../lib/types';
 
   // ---- Constants --------------------------------------------------------------
 
-  const FRETS = Array.from({ length: 16 }, (_, fret) => fret);
-  const FRET_MARKERS: readonly number[] = [3, 5, 7, 9, 12, 15];
+  const FRETS = Array.from({ length: MAX_FRET - MIN_FRET + 1 }, (_, i) => MIN_FRET + i);
+  /** Common frets for one-tap picking (SPEC-v3 §7.2). */
+  const FRET_JUMPS: readonly number[] = [0, 3, 5, 7, 8, 12];
+  /** Fretboard rows from the thinnest string (String 1) to the thickest (String 6). */
   const STRING_ROWS: readonly number[] = [1, 2, 3, 4, 5, 6];
   const STRING_MIN = 24;
   const STRING_MAX = 84;
@@ -71,17 +78,39 @@
 
   const tuning = $derived(toTuning(strings));
 
+  /** Note names of the open strings: `lowToHigh` for the tuners, `highToLow` for the fretboard rows (SPEC-v3 §7.1). */
+  const tuningLabels = $derived(tuningNoteLabels(tuning, store.activeAccidental));
+
   function handFor(midi: number): Hand {
     return handMode === 'auto' ? handForMidi(midi) : handMode;
+  }
+
+  /**
+   * Hands for notes sounding at the given x positions. In Auto mode, notes that share an x form
+   * one chord and are split between the hands (SPEC-v3 §7.3).
+   */
+  function assignHands(items: ReadonlyArray<{ midi: number; x: number }>): Hand[] {
+    const spans: NoteSpan[] = items.map((item, i) => ({
+      id: String(i),
+      midi: item.midi,
+      x: item.x,
+      width: DEFAULT_NOTE_WIDTH,
+      accidental: store.activeAccidental,
+      hand: handForMidi(item.midi),
+    }));
+    const mode = handMode;
+    if (mode === 'auto') applyAutoHands(spans);
+    else for (const span of spans) span.hand = mode;
+    return spans.map((span) => span.hand);
   }
 
   function labelOf(midi: number): string {
     return midiLabel(midi, store.activeAccidental);
   }
 
-  function candidateAt(stringNumber: number, fret: number): Candidate {
-    const midi = fretToMidi(tuning, stringNumber, fret, capo, octaveShift);
-    return { stringNumber, fret, midi, hand: handFor(midi) };
+  /** Name of an open string by its number, e.g. `E2` for String 6 in standard tuning. */
+  function stringName(stringNumber: number): string {
+    return tuningLabels.lowToHigh[6 - stringNumber];
   }
 
   function selectPreset(id: string): void {
@@ -107,10 +136,44 @@
     capo = clamp(Math.round(value), 0, CAPO_MAX);
   }
 
+  // ---- Quick string + fret picker (SPEC-v3 §7.2) -----------------------------
+
+  /** String 1 is the highest string, String 6 the lowest. The default is the low E. */
+  let picker = $state({ stringNumber: 6, fret: 0 });
+  const pickerMidi = $derived(fretToMidi(tuning, picker.stringNumber, picker.fret, capo, octaveShift));
+  const pickerHand = $derived(handFor(pickerMidi));
+
+  function playPicker(): void {
+    void resumeAudio();
+    playNote(pickerMidi);
+  }
+
+  function selectString(stringNumber: number): void {
+    picker = { ...picker, stringNumber };
+    playPicker();
+  }
+
+  function setFret(value: number): void {
+    const fret = clamp(Math.round(Number.isFinite(value) ? value : 0), MIN_FRET, MAX_FRET);
+    picker = { ...picker, fret };
+    playPicker();
+  }
+
+  function pickFromFretboard(stringNumber: number, fret: number): void {
+    picker = { stringNumber, fret };
+    playPicker();
+  }
+
+  function insertPicked(): void {
+    store.insertNotes(
+      [{ midi: pickerMidi, x: 0, width: DEFAULT_NOTE_WIDTH, accidental: store.activeAccidental, hand: pickerHand }],
+      'append',
+    );
+  }
+
   // ---- Quick lookup and fretboard -------------------------------------------
 
   let query = $state('');
-  let picked = $state<{ stringNumber: number; fret: number } | null>(null);
   /** Chosen candidate per result entry, keyed by entry index. Reset whenever the input changes. */
   let choice = $state<Record<number, number>>({});
   let arpeggio = $state(false);
@@ -131,19 +194,8 @@
     ),
   );
 
-  const pickedEntry = $derived(
-    picked
-      ? {
-          token: `S${picked.stringNumber}·f${picked.fret}`,
-          candidates: [candidateAt(picked.stringNumber, picked.fret)],
-        }
-      : null,
-  );
-
-  const entries = $derived<Entry[]>(pickedEntry ? [pickedEntry] : quickEntries);
-
   const resolved = $derived.by((): Resolved[] =>
-    entries.map((entry, index) => {
+    quickEntries.map((entry, index) => {
       const pick = Math.min(choice[index] ?? 0, entry.candidates.length - 1);
       const others = entry.candidates
         .map((candidate, k) => ({ index: k, candidate }))
@@ -152,22 +204,17 @@
     }),
   );
 
+  /** Hands of the resolved results. Without arpeggio they all sound together, so they form one chord. */
+  const quickHands = $derived(
+    assignHands(resolved.map((r, i) => ({ midi: r.chosen.midi, x: arpeggio ? i * ARPEGGIO_STEP_PX : 0 }))),
+  );
+
   function onQueryInput(): void {
-    picked = null;
     choice = {};
   }
 
   function chooseAlternative(entryIndex: number, candidateIndex: number): void {
     choice = { ...choice, [entryIndex]: candidateIndex };
-  }
-
-  function pickFret(stringNumber: number, fret: number): void {
-    const c = candidateAt(stringNumber, fret);
-    picked = { stringNumber, fret };
-    choice = {};
-    query = '';
-    void resumeAudio();
-    playNote(c.midi);
   }
 
   function labelAt(stringNumber: number, fret: number): string {
@@ -188,7 +235,7 @@
       x: arpeggio ? i * ARPEGGIO_STEP_PX : 0,
       width: DEFAULT_NOTE_WIDTH,
       accidental: store.activeAccidental,
-      hand: r.chosen.hand,
+      hand: quickHands[i],
     }));
   }
 
@@ -272,15 +319,13 @@
   $effect(() => () => stopPreview());
 </script>
 
-<section class="card converter" aria-label="Guitar tab to piano converter">
+<section class="converter" aria-label="Guitar tab to piano converter">
   <header class="card-head">
     <h2 class="section-title">Guitar Tab → Piano</h2>
     <div class="segmented" role="group" aria-label="Converter mode">
       <button type="button" aria-pressed={mode === 'quick'} onclick={() => (mode = 'quick')}>Quick / Fretboard</button>
       <button type="button" aria-pressed={mode === 'tab'} onclick={() => (mode = 'tab')}>Paste ASCII Tab</button>
     </div>
-    <span class="spacer"></span>
-    <button type="button" class="btn btn-icon" aria-label="Close converter" onclick={() => store.toggleConverter()}>×</button>
   </header>
 
   <div class="strip">
@@ -294,12 +339,12 @@
       </select>
     </div>
 
-    <div class="group chips" role="group" aria-label="Open strings">
+    <div class="group chips" role="group" aria-label="Open strings, low to high">
       {#each strings as midi, i (i)}
         <span class="chip mono">
-          S{6 - i}: {labelOf(midi)}
-          <button type="button" aria-label="Lower S{6 - i}" onclick={() => stepString(i, -1)}>−</button>
-          <button type="button" aria-label="Raise S{6 - i}" onclick={() => stepString(i, 1)}>+</button>
+          {labelOf(midi)}
+          <button type="button" aria-label="Lower {labelOf(midi)} string" onclick={() => stepString(i, -1)}>−</button>
+          <button type="button" aria-label="Raise {labelOf(midi)} string" onclick={() => stepString(i, 1)}>+</button>
         </span>
       {/each}
     </div>
@@ -332,6 +377,47 @@
 
   {#if mode === 'quick'}
     <div class="body">
+      <div class="picker" role="group" aria-label="Quick string and fret picker">
+        <div class="picker-strings" role="group" aria-label="String">
+          {#each STRING_ROWS as s (s)}
+            <button
+              type="button"
+              class="string-pill mono"
+              aria-pressed={picker.stringNumber === s}
+              onclick={() => selectString(s)}
+            >{tuningLabels.highToLow[s - 1]}</button>
+          {/each}
+        </div>
+
+        <div class="picker-fret">
+          <span class="toolbar-label" id="fret-label">Fret</span>
+          <button type="button" class="btn btn-icon" aria-label="Fret down" disabled={picker.fret <= MIN_FRET} onclick={() => setFret(picker.fret - 1)}>−</button>
+          <input
+            class="input input-mono fret-input"
+            type="number"
+            min={MIN_FRET}
+            max={MAX_FRET}
+            step="1"
+            aria-labelledby="fret-label"
+            value={picker.fret}
+            onchange={(event) => setFret(Number((event.currentTarget as HTMLInputElement).value))}
+          />
+          <button type="button" class="btn btn-icon" aria-label="Fret up" disabled={picker.fret >= MAX_FRET} onclick={() => setFret(picker.fret + 1)}>+</button>
+          <div class="jumps" role="group" aria-label="Common frets">
+            {#each FRET_JUMPS as f (f)}
+              <button type="button" class="jump mono" aria-pressed={picker.fret === f} onclick={() => setFret(f)}>{f}</button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="live">
+          <span class="live-text mono">
+            {stringName(picker.stringNumber)} + Fret {picker.fret} → <strong>{labelOf(pickerMidi)}</strong> · {pickerHand}
+          </span>
+          <button type="button" class="btn btn-primary" onclick={insertPicked}>+ Insert</button>
+        </div>
+      </div>
+
       <input
         class="input input-mono quick-input"
         type="text"
@@ -344,10 +430,10 @@
       <div class="results" aria-live="polite">
         {#if resolved.length === 0}
           <p class="hint mono">
-            {#if quickParse.invalidTokens.length > 0 && picked === null}
+            {#if quickParse.invalidTokens.length > 0}
               No match for {quickParse.invalidTokens.join(', ')} in this tuning.
             {:else}
-              Type a note or click a fret below.
+              Type a note, or pick a string and fret above.
             {/if}
           </p>
         {/if}
@@ -362,11 +448,11 @@
               aria-label="Play {labelOf(r.chosen.midi)}"
             >
               <span class="note-name mono">{labelOf(r.chosen.midi)}</span>
-              <span class="note-sub mono">S{r.chosen.stringNumber}·f{r.chosen.fret} · {r.chosen.hand}</span>
+              <span class="note-sub mono">{stringName(r.chosen.stringNumber)} · f{r.chosen.fret} · {quickHands[r.index]}</span>
             </button>
             {#each r.others as alt (alt.index)}
               <button type="button" class="also-chip mono" onclick={() => chooseAlternative(r.index, alt.index)}>
-                Also S{alt.candidate.stringNumber}·f{alt.candidate.fret} → {labelOf(alt.candidate.midi)}
+                Also {stringName(alt.candidate.stringNumber)} · f{alt.candidate.fret} → {labelOf(alt.candidate.midi)}
               </button>
             {/each}
           </div>
@@ -388,28 +474,34 @@
       </div>
 
       <div class="fretboard">
-        <div class="fret-grid" role="group" aria-label="Mini fretboard">
+        <div class="fret-grid" role="group" aria-label="Fretboard, frets {MIN_FRET} to {MAX_FRET}">
           <div class="corner"></div>
           {#each FRETS as f (f)}
             <div class="fret-head mono">{f}</div>
           {/each}
 
           {#each STRING_ROWS as s (s)}
-            <div class="string-label mono">S{s}</div>
+            <div class="string-label mono">{tuningLabels.highToLow[s - 1]}</div>
             {#each FRETS as f (f)}
               <button
                 type="button"
                 class="fret-cell mono"
-                class:picked={picked !== null && picked.stringNumber === s && picked.fret === f}
-                onclick={() => pickFret(s, f)}
-                aria-label="String {s} fret {f}, {labelAt(s, f)}"
+                class:picked={picker.stringNumber === s && picker.fret === f}
+                onclick={() => pickFromFretboard(s, f)}
+                aria-label="{tuningLabels.highToLow[s - 1]} string, fret {f}, {labelAt(s, f)}"
               >{labelAt(s, f)}</button>
             {/each}
           {/each}
 
           <div class="corner"></div>
           {#each FRETS as f (f)}
-            <div class="marker">{#if FRET_MARKERS.includes(f)}<span></span>{/if}</div>
+            <div class="marker">
+              {#if inlayKind(f) === 'single'}
+                <span></span>
+              {:else if inlayKind(f) === 'double'}
+                <span></span><span></span>
+              {/if}
+            </div>
           {/each}
         </div>
       </div>
@@ -460,7 +552,7 @@
 
 <style>
   .converter {
-    overflow: hidden;
+    min-width: 0;
   }
 
   .card-head {
@@ -470,10 +562,6 @@
     gap: 10px 12px;
     padding: 10px 14px;
     border-bottom: var(--border-ink);
-  }
-
-  .spacer {
-    flex: 1;
   }
 
   .strip {
@@ -530,6 +618,90 @@
     flex-direction: column;
     gap: 12px;
     padding: 12px 14px;
+  }
+
+  .picker {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+    background: var(--bg-subtle);
+    border: var(--border-ink);
+    border-radius: var(--radius-control);
+  }
+
+  .picker-strings {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .string-pill {
+    min-width: 52px;
+    min-height: 30px;
+    padding: 4px 8px;
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+    border: var(--border-ink);
+    border-radius: var(--radius-control);
+    box-shadow: var(--shadow-control);
+    font: 700 12px/1 var(--font-mono);
+    cursor: pointer;
+  }
+
+  .string-pill[aria-pressed='true'] {
+    background: var(--accent);
+    color: var(--bg-surface);
+  }
+
+  .picker-fret {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .fret-input {
+    width: 72px;
+    text-align: center;
+  }
+
+  .jumps {
+    display: flex;
+    gap: 4px;
+  }
+
+  .jump {
+    min-width: 30px;
+    min-height: 28px;
+    padding: 2px 6px;
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+    border: var(--border-ink);
+    border-radius: var(--radius-note);
+    font: 700 12px/1 var(--font-mono);
+    cursor: pointer;
+  }
+
+  .jump[aria-pressed='true'] {
+    background: var(--accent);
+    color: var(--bg-surface);
+  }
+
+  .live {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    background: var(--bg-surface);
+    border: var(--border-ink);
+    border-radius: var(--radius-control);
+  }
+
+  .live-text {
+    font: 600 13px/1.4 var(--font-mono);
   }
 
   .quick-input {
@@ -629,8 +801,8 @@
 
   .fret-grid {
     display: grid;
-    grid-template-columns: 40px repeat(16, minmax(40px, 1fr));
-    min-width: 700px;
+    grid-template-columns: 44px repeat(25, minmax(34px, 1fr));
+    min-width: 920px;
   }
 
   .corner {
@@ -681,6 +853,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    gap: 3px;
   }
 
   .marker span {

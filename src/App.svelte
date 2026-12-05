@@ -1,7 +1,6 @@
 <script lang="ts">
   import Toolbar from './components/Toolbar.svelte';
-  import LyricInput from './components/LyricInput.svelte';
-  import TabConverter from './components/TabConverter.svelte';
+  import StudioDock from './components/StudioDock.svelte';
   import SheetLane from './components/SheetLane.svelte';
   import { store } from './lib/store.svelte';
 
@@ -52,18 +51,14 @@
 <div class="app">
   <Toolbar playing={store.playing} onTogglePlay={togglePlay} />
 
-  <main class="workspace">
-    <LyricInput />
-
-    {#if store.converterOpen}
-      <TabConverter />
-    {/if}
-
+  <main class="workspace" class:docked={store.dockOpen}>
     <section class="sheet-stack" aria-label="Sheet lines">
       {#each store.lines as line (line.id)}
         <SheetLane lineId={line.id} />
       {/each}
     </section>
+
+    <StudioDock />
   </main>
 
   <footer class="legend mono">
@@ -87,6 +82,20 @@
     box-sizing: border-box;
     margin: 0 auto;
     padding: 24px 20px 32px;
+  }
+
+  /* With the dock open, the sheet keeps the left of the screen clear of the fixed card (SPEC-v3 §8.1). */
+  @media (min-width: 1024px) {
+    .workspace.docked {
+      max-width: none;
+      margin: 0 432px 0 0;
+    }
+  }
+
+  @media (max-width: 1023px) {
+    .workspace.docked {
+      padding-bottom: 56vh;
+    }
   }
 
   .sheet-stack {
