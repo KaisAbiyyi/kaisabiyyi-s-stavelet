@@ -3,6 +3,13 @@
 export type AccidentalPref = 'sharp' | 'flat';
 export type Hand = 'RH' | 'LH';
 
+/** Rhythmic snap step (SPEC-v3 §3, §5.1). Values are in beat fractions; see snapStepPx in music.ts. */
+export type SnapDivision = '1/1' | '1/2' | '1/4' | '1/3' | 'free';
+/** Toolbar hand default: automatic split, or a forced hand (SPEC-v3 §3). */
+export type HandAssignMode = 'auto' | 'RH' | 'LH';
+/** Playability level of a simultaneous cluster (SPEC-v3 §3, §6.3). */
+export type DifficultyLevel = 'easy' | 'medium' | 'hard' | 'impossible';
+
 export interface NoteSpan {
   id: string;
   /** Integer strictly clamped to 21 (A0) .. 108 (C8). */
@@ -15,6 +22,29 @@ export interface NoteSpan {
   accidental: AccidentalPref;
   /** Visual tint for Left vs Right hand. */
   hand: Hand;
+  /**
+   * Character index in SheetLine.text whose stretch gap was created or owned by this note
+   * via Ctrl+Resize. Used to shrink or remove the stretch cleanly when resizing back or deleting.
+   */
+  stretchAnchor?: number;
+}
+
+/** Playability assessment of one simultaneous note cluster (SPEC-v3 §3, §6.3). */
+export interface ChordAssessment {
+  id: string;
+  /** Horizontal span of this simultaneous note cluster. */
+  x: number;
+  rightX: number;
+  noteIds: string[];
+  level: DifficultyLevel;
+  lhCount: number;
+  rhCount: number;
+  lhSpanSemitones: number;
+  rhSpanSemitones: number;
+  /** Short badge label: 'EASY' | 'MED' | 'HARD' | '! IMPOSSIBLE'. */
+  badge: string;
+  /** Human-readable explanation shown on hover or inspect. */
+  reason: string;
 }
 
 export interface SheetLine {

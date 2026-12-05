@@ -3,7 +3,9 @@
 
 import type { CharLayout, NoteSpan, PitchSlot, RowBand, SheetLine, SubLaneAssignment, VerticalLayout } from './types';
 import {
+  CONTENT_X,
   GRID_HEIGHT,
+  GUTTER_W,
   NATURAL_PC,
   ROW_COUNT,
   ROW_HEIGHT,
@@ -14,10 +16,8 @@ import {
 
 // ---- Canvas geometry (§6.3) ------------------------------------------------
 
-/** Left gutter that displays row labels C..B. */
-export const GUTTER_W = 36;
-/** Sheet content origin (x of the first lyric character / note at x = 0). */
-export const CONTENT_X = GUTTER_W + 16; // 52
+// GUTTER_W and CONTENT_X are defined in music.ts (snapX needs the origin); re-exported for layout callers.
+export { CONTENT_X, GUTTER_W };
 /** 1.5px divider drawn under the 7-row grid. */
 export const DIVIDER_HEIGHT = 1.5;
 /** Lyric strip below the grid (y = 196..240). */
@@ -147,6 +147,32 @@ export function findAnchorCharIndex(charLayout: readonly CharLayout[], startNote
   return anchor;
 }
 
+/**
+ * The character whose stretch gap a note owns (SPEC-v3 §4.1), in this order:
+ *   1. The stored note.stretchAnchor, if it is still a valid index into line.text.
+ *   2. The last character whose left edge lies within the note (±2px) and already has a gap.
+ *   3. Otherwise the last character at or before the note's right edge.
+ * Returns -1 when the line has no characters.
+ */
+export function resolveStretchAnchor(
+  line: Pick<SheetLine, 'text' | 'stretches'>,
+  note: Pick<NoteSpan, 'x' | 'width' | 'stretchAnchor'>,
+  charLayout: readonly CharLayout[],
+): number {
+  const stored = note.stretchAnchor;
+  if (stored !== undefined && stored >= 0 && stored < line.text.length) return stored;
+
+  const left = note.x - 2;
+  const right = note.x + note.width + 2;
+  let owned = -1;
+  for (let i = 0; i < charLayout.length; i++) {
+    const x = charLayout[i].x;
+    if (x >= left && x <= right && (line.stretches[i] ?? 0) > 0) owned = i;
+  }
+  if (owned !== -1) return owned;
+  return findAnchorCharIndex(charLayout, note.x + note.width);
+}
+
 export interface DownstreamSnapshot {
   id: string;
   startX: number;
@@ -222,6 +248,46 @@ export function computeStretchResize(start: StretchResizeStart, dx: number): Res
     appliedDelta,
     downstreamX,
   };
+}
+
+/**
+ * Deletes a note. If it owned a lyric stretch that no remaining note shares, that stretch is
+ * removed and downstream notes move left by the same amount, so the lyric snaps back (SPEC-v3 §4.2).
+ * Mutates `line` in place. Returns false when no note has that id.
+ */
+export function removeNoteWithStretchCleanup(line: SheetLine, noteId: string, measure: TextMeasurer): boolean {
+  const index = line.notes.findIndex((n) => n.id === noteId);
+  if (index < 0) return false;
+
+  const target = line.notes[index];
+  // Measured before the removal; stretch positions are unaffected by removing a note.
+  const charLayout = buildCharLayout(line, measure);
+  line.notes.splice(index, 1);
+
+  let anchorIdx = -1;
+  const stored = target.stretchAnchor;
+  if (stored !== undefined && stored >= 0 && stored < line.text.length) {
+    anchorIdx = stored;
+  } else {
+    for (let i = 0; i < charLayout.length; i++) {
+      const x = charLayout[i].x;
+      if (x >= target.x - 2 && x <= target.x + target.width + 2 && (line.stretches[i] ?? 0) > 0) anchorIdx = i;
+    }
+  }
+  if (anchorIdx < 0) return true;
+
+  const stillClaimed = line.notes.some((n) => n.stretchAnchor === anchorIdx);
+  if (stillClaimed) return true;
+
+  const removedPx = line.stretches[anchorIdx] ?? 0;
+  delete line.stretches[anchorIdx];
+  if (removedPx > 0) {
+    const cutoffX = charLayout[anchorIdx].x + charLayout[anchorIdx].width;
+    for (const n of line.notes) {
+      if (n.x >= cutoffX - DOWNSTREAM_TOLERANCE) n.x = Math.max(CONTENT_X, n.x - removedPx);
+    }
+  }
+  return true;
 }
 
 // ---- Overlap sub-lane stacking (§6.4) --------------------------------------
