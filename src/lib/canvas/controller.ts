@@ -18,6 +18,7 @@ import {
   removeNoteWithStretchCleanup,
   resolveStretchAnchor,
   snapshotDownstream,
+  wordEndAnchor,
   type StretchResizeStart,
   type TextMeasurer,
   yToPitchSlotInLayout,
@@ -474,10 +475,28 @@ export class SheetController {
     return Math.max(NOTE_CREATE_MIN_WIDTH, snapStepPx(this.host.getSnapDivision()));
   }
 
+  /**
+   * A gap binds to a whole word: when the anchor sits inside a word, the gap moves to that word's end
+   * (its px go with it when no other note shares the old gap). Returns the anchor to use.
+   */
+  private bindGapToWord(line: SheetLine, note: NoteSpan, anchor: number): number {
+    const end = wordEndAnchor(line.text, anchor);
+    if (end === anchor) return anchor;
+    const px = line.stretches[anchor] ?? 0;
+    const sharedWithOthers = line.notes.some((n) => n !== note && n.stretchAnchor === anchor);
+    if (px > 0 && sharedWithOthers) return anchor;
+    if (px > 0) {
+      delete line.stretches[anchor];
+      line.stretches[end] = (line.stretches[end] ?? 0) + px;
+    }
+    return end;
+  }
+
   private snapshotStretch(line: SheetLine, note: NoteSpan, layout: LaneLayout): StretchResizeStart {
     const startRight = note.x + note.width;
-    // The owned gap is remembered on the note, so later shrinks and deletes target the same character (SPEC-v3 §4.1).
-    const anchorIndex = resolveStretchAnchor(line, note, layout.charLayout);
+    // The owned gap is remembered on the note, so later shrinks and deletes target the same word (SPEC-v3 §4.1).
+    const resolved = resolveStretchAnchor(line, note, layout.charLayout);
+    const anchorIndex = resolved >= 0 ? this.bindGapToWord(line, note, resolved) : -1;
     if (anchorIndex >= 0) note.stretchAnchor = anchorIndex;
     return {
       startWidth: note.width,

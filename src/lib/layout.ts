@@ -182,6 +182,17 @@ function matchWords(a: readonly string[], b: readonly string[]): number[] {
 }
 
 /**
+ * The last character of the word that contains `index`, so a gap never splits a word. A gap on
+ * whitespace (or a negative index) is returned unchanged.
+ */
+export function wordEndAnchor(text: string, index: number): number {
+  if (index < 0 || index >= text.length || /\s/.test(text.charAt(index))) return index;
+  let i = index;
+  while (i + 1 < text.length && !/\s/.test(text.charAt(i + 1))) i++;
+  return i;
+}
+
+/**
  * Carries lyric stretches over to an edited lyric (SPEC-v3 §4.1). A stretch belongs to the word
  * before its gap, so when the text changes it moves with that word instead of keeping its character
  * index. A stretch whose word was removed is dropped.
