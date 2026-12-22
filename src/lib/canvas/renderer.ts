@@ -8,23 +8,27 @@ import {
   HEADER_BAND_H,
   LYRIC_FONT,
   LYRIC_STRIP_HEIGHT,
-  slotBlockY,
+  ROW_H,
+  fitPills,
+  noteRowSpan,
+  rowTopY,
   stretchDotXs,
 } from '../layout';
 import {
   CONTENT_X,
   PX_PER_BEAT,
-  ROW_COUNT,
-  SHARP_AFTER_ROWS,
   clamp,
   isBlackKey,
   midiLabel,
-  slotKeyForMidi,
+  octaveFromMidi,
+  pitchClassFromMidi,
+  pitchClassLabel,
 } from '../music';
 import type {
   CharLayout,
   ChordAssessment,
   DifficultyLevel,
+  GridBand,
   Hand,
   NoteSpan,
   SubLaneAssignment,
@@ -121,30 +125,31 @@ export function readPalette(source: Element): Palette {
 
 export const STRETCH_BADGE_TEXT = 'STRETCH LYRIC';
 
-const ROW_NAMES: readonly string[] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
-const NOTE_RADIUS = 4;
-const NOTE_HARD_SHADOW = 2;
+const NOTE_RADIUS = 3;
+const NOTE_HARD_SHADOW = 1;
 const NOTE_BORDER_WIDTH = 1.5;
-const SELECTION_GAP = 3;
+const SELECTION_GAP = 2;
 const SELECTION_WIDTH = 2;
 /** Lyric word highlight: half its height and its side padding, in px. */
 const LYRIC_FOCUS_HALF_H = 13;
 const LYRIC_FOCUS_PAD = 3;
 /** Fill opacity of a selected note that is not the active one. */
 const SELECTED_TINT_ALPHA = 0.22;
-const TICK_LENGTH = 7;
+/** Gutter piano key: length of a black key, and row tints behind the grid. */
+const BLACK_KEY_LENGTH = 16;
+const BLACK_ROW_TINT = 'rgba(31, 30, 28, 0.07)';
+const OCTAVE_LINE = 'rgba(31, 30, 28, 0.4)';
 const PLAYHEAD_WIDTH = 2;
 const GHOST_ALPHA = 0.45;
 const GHOST_LABEL_ALPHA = 0.85;
-const SEAM_ALPHA = 0.5;
 const DOT_CHAR = '·';
 const MIN_LABEL_HEIGHT = 10;
 const MIN_LABEL_WIDTH = 26;
 const LABEL_PADDING_X = 5;
 
 /** Hand badge: a small R or L pill at the block's right edge (SPEC-v3 §6.4). */
-const HAND_BADGE_SIZE = 12;
-const HAND_BADGE_INSET = 4;
+const HAND_BADGE_SIZE = 10;
+const HAND_BADGE_INSET = 3;
 /** Blocks narrower than this show no hand badge. */
 const HAND_BADGE_MIN_BLOCK_W = 34;
 
@@ -155,10 +160,10 @@ const BAR_PX = 4 * PX_PER_BEAT;
 /** Difficulty pill height; pills sit at the bottom of the status band. */
 const PILL_H = 11;
 const PILL_PAD_X = 5;
-const IMPOSSIBLE_BOX_PAD = 3;
+const IMPOSSIBLE_BOX_PAD = 2;
 const IMPOSSIBLE_BOX_WIDTH = 2;
 
-const GUTTER_FONT = "600 11px 'JetBrains Mono', ui-monospace, monospace";
+const GUTTER_FONT = "600 10px 'JetBrains Mono', ui-monospace, monospace";
 const NOTE_LABEL_FONT = "600 10px 'JetBrains Mono', ui-monospace, monospace";
 const BADGE_FONT = "600 9px 'JetBrains Mono', ui-monospace, monospace";
 const HAND_BADGE_FONT = "700 8px 'JetBrains Mono', ui-monospace, monospace";
@@ -188,9 +193,10 @@ export interface GhostPreview {
   x: number;
   /** Width in px of the prospective note. */
   width: number;
-  /** Slot the preview snaps to (integer = natural row, x.5 = black-key border). */
-  slotKey: number;
-  isBlack: boolean;
+  midi: number;
+  /** Band under the pointer, where the preview is drawn. */
+  bandHand: Hand;
+  /** Hand the new note gets: the band's, or the forced toolbar choice. */
   hand: Hand;
   /** Prospective label, e.g. `F#4`. */
   label: string;
@@ -219,7 +225,7 @@ export interface SheetRenderModel {
   notes: readonly NoteSpan[];
   charLayout: readonly CharLayout[];
   subLanes: ReadonlyMap<string, SubLaneAssignment>;
-  /** Dynamic row bands; drives every vertical position and the canvas height (SPEC-v2 A.3). */
+  /** Hand bands; drives every vertical position and the canvas height (SPEC-v4 §1). */
   vLayout: VerticalLayout;
   /** Ids of the selected notes. Other selected notes get a tint; the active one gets the outline. */
   selectedIds: ReadonlySet<string>;
@@ -243,17 +249,14 @@ export interface SheetRenderModel {
 
 // ---- Geometry shared with the controller -----------------------------------
 
-/**
- * Rectangle of a note block: x/w from the note, y/h from its row band or
- * black-key stack in the dynamic layout (SPEC-v2 A.5). Height is always 24px.
- */
+/** Rectangle of a note block: x/w from the note, y/h from its pitch row (layout.ts). */
 export function noteBlockRect(
-  note: Pick<NoteSpan, 'midi' | 'x' | 'width'>,
+  note: Pick<NoteSpan, 'midi' | 'hand' | 'x' | 'width'>,
   sub: SubLaneAssignment | undefined,
   vLayout: VerticalLayout,
 ): BlockRect {
-  const block = slotBlockY(slotKeyForMidi(note.midi), sub?.subLane ?? 0, vLayout);
-  return { x: note.x, y: block.y, w: note.width, h: block.h };
+  const { y, h } = noteRowSpan(note, sub, vLayout);
+  return { x: note.x, y, w: note.width, h };
 }
 
 // ---- HiDPI sizing -----------------------------------------------------------
@@ -296,11 +299,11 @@ export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   ctx.fillRect(0, 0, w, h);
 
   drawStatusBand(ctx, w, p);
-  drawRowZebra(ctx, w, p, model.vLayout);
-  drawSeams(ctx, w, p, model.vLayout);
+  drawRowTints(ctx, w, model.vLayout);
   drawRhythmGrid(ctx, model);
   drawGridLines(ctx, w, p, model.vLayout);
   drawGutter(ctx, p, model.vLayout);
+  drawBandLabels(ctx, w, p, model.vLayout);
   drawDivider(ctx, w, p, model.vLayout);
   drawLyricFocus(ctx, model);
   drawLyricStrip(ctx, model);
@@ -316,7 +319,7 @@ export function drawSheet(ctx: CanvasRenderingContext2D, model: SheetRenderModel
   ctx.restore();
 }
 
-/** The 22px status strip above row C. Measure numbers sit at its top, difficulty pills below them. */
+/** The 22px status strip above the grid. Measure numbers sit at its top, difficulty pills below them. */
 function drawStatusBand(ctx: CanvasRenderingContext2D, width: number, p: Palette): void {
   ctx.fillStyle = p.bgSurface;
   ctx.fillRect(0, 0, width, HEADER_BAND_H);
@@ -324,24 +327,18 @@ function drawStatusBand(ctx: CanvasRenderingContext2D, width: number, p: Palette
   ctx.fillRect(0, HEADER_BAND_H - 1, width, 1);
 }
 
-function drawRowZebra(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
-  ctx.fillStyle = p.bgSubtle;
-  for (const band of vLayout.rows) {
-    if (band.row % 2 === 1) {
-      ctx.fillRect(0, band.top, width, band.height);
-    }
-  }
+/** The bands of a layout, top to bottom. */
+function bandsOf(vLayout: VerticalLayout): GridBand[] {
+  return [vLayout.bands.RH, vLayout.bands.LH];
 }
 
-/** Expanded sharp seams get a faint band so the extra height reads as one border. */
-function drawSeams(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
-  for (const band of vLayout.rows) {
-    if (band.seamAfterHeight <= 0) continue;
-    ctx.save();
-    ctx.globalAlpha = SEAM_ALPHA;
-    ctx.fillStyle = p.bgSubtle;
-    ctx.fillRect(0, band.top + band.height, width, band.seamAfterHeight);
-    ctx.restore();
+/** Black-key rows are slightly darker. */
+function drawRowTints(ctx: CanvasRenderingContext2D, width: number, vLayout: VerticalLayout): void {
+  ctx.fillStyle = BLACK_ROW_TINT;
+  for (const band of bandsOf(vLayout)) {
+    for (let midi = band.low; midi <= band.high; midi++) {
+      if (isBlackKey(midi)) ctx.fillRect(GUTTER_W, rowTopY(band, midi), width - GUTTER_W, ROW_H);
+    }
   }
 }
 
@@ -393,44 +390,60 @@ function drawRhythmGrid(ctx: CanvasRenderingContext2D, model: SheetRenderModel):
   }
 }
 
+/** A line under every row; the one under each C is stronger. */
 function drawGridLines(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
-  ctx.strokeStyle = p.gridLine;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let row = 0; row < ROW_COUNT - 1; row++) {
-    const y = vLayout.rows[row].borderAfterY + 0.5;
-    ctx.moveTo(GUTTER_W, y);
-    ctx.lineTo(width, y);
+  for (const band of bandsOf(vLayout)) {
+    for (let midi = band.low; midi <= band.high; midi++) {
+      ctx.fillStyle = pitchClassFromMidi(midi) === 0 ? OCTAVE_LINE : p.gridLine;
+      ctx.fillRect(GUTTER_W, rowTopY(band, midi) + ROW_H - 1, width - GUTTER_W, 1);
+    }
   }
-  ctx.stroke();
 }
 
-/** Gutter: row labels C..B centred on their bands, black-key border ticks, and the gutter separator. */
+/** Gutter: one piano key per row; natural notes are named, and every C carries its octave. */
 function drawGutter(ctx: CanvasRenderingContext2D, p: Palette, vLayout: VerticalLayout): void {
-  ctx.strokeStyle = p.gridLine;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(GUTTER_W + 0.5, HEADER_BAND_H);
-  ctx.lineTo(GUTTER_W + 0.5, vLayout.gridHeight);
-  ctx.stroke();
+  ctx.font = GUTTER_FONT;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (const band of bandsOf(vLayout)) {
+    for (let midi = band.low; midi <= band.high; midi++) {
+      const y = rowTopY(band, midi);
+      ctx.fillStyle = p.bgSurface;
+      ctx.fillRect(0, y, GUTTER_W, ROW_H);
+      ctx.fillStyle = p.gridLine;
+      ctx.fillRect(0, y + ROW_H - 1, GUTTER_W, 1);
+      if (isBlackKey(midi)) {
+        ctx.fillStyle = p.inkPrimary;
+        ctx.fillRect(0, y + 1, BLACK_KEY_LENGTH, ROW_H - 2);
+        continue;
+      }
+      const pc = pitchClassFromMidi(midi);
+      ctx.fillStyle = pc === 0 ? p.inkPrimary : p.inkMuted;
+      ctx.fillText(pc === 0 ? `C${octaveFromMidi(midi)}` : pitchClassLabel(pc), GUTTER_W - 3, y + ROW_H / 2 + 0.5);
+    }
+    ctx.fillStyle = p.inkPrimary;
+    ctx.fillRect(GUTTER_W, band.top, 1, band.height);
+  }
+}
+
+/** The RH / LH tags: RH in the status band above its rows, LH in the divider between the bands. */
+function drawBandLabels(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
+  const { RH, LH } = vLayout.bands;
+  const gapTop = RH.top + RH.height;
+
+  ctx.fillStyle = p.bgSubtle;
+  ctx.fillRect(0, gapTop, width, LH.top - gapTop);
+  ctx.fillStyle = p.inkPrimary;
+  ctx.fillRect(0, gapTop, width, DIVIDER_HEIGHT);
+  ctx.fillRect(0, LH.top - DIVIDER_HEIGHT, width, DIVIDER_HEIGHT);
 
   ctx.font = GUTTER_FONT;
-  ctx.fillStyle = p.inkPrimary;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  for (const band of vLayout.rows) {
-    ctx.fillText(ROW_NAMES[band.row], GUTTER_W / 2, band.top + band.height / 2);
-  }
-
-  ctx.strokeStyle = p.inkPrimary;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (const row of SHARP_AFTER_ROWS) {
-    const y = vLayout.rows[row].borderAfterY + 0.5;
-    ctx.moveTo(GUTTER_W - TICK_LENGTH, y);
-    ctx.lineTo(GUTTER_W, y);
-  }
-  ctx.stroke();
+  ctx.fillStyle = p.rhBadge;
+  ctx.fillText('RH', GUTTER_W / 2, RH.top - 7);
+  ctx.fillStyle = p.lhBadge;
+  ctx.fillText('LH', GUTTER_W / 2, (gapTop + LH.top) / 2 + 0.5);
 }
 
 function drawDivider(ctx: CanvasRenderingContext2D, width: number, p: Palette, vLayout: VerticalLayout): void {
@@ -552,7 +565,7 @@ function drawNotes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
       ctx.globalAlpha = 1;
     }
 
-    const showBadge = rect.w >= HAND_BADGE_MIN_BLOCK_W;
+    const showBadge = rect.w >= HAND_BADGE_MIN_BLOCK_W && rect.h >= HAND_BADGE_SIZE;
     drawNoteLabel(ctx, p, note, rect, isBlack, showBadge);
     if (showBadge) drawHandBadge(ctx, p, note, rect);
 
@@ -615,27 +628,30 @@ function drawHandBadge(ctx: CanvasRenderingContext2D, p: Palette, note: NoteSpan
 function drawImpossibleBoxes(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
   for (const a of model.assessments) {
     if (a.level !== 'impossible') continue;
-    const rects: BlockRect[] = [];
-    for (const note of model.notes) {
-      if (a.noteIds.includes(note.id)) {
-        rects.push(noteBlockRect(note, model.subLanes.get(note.id), model.vLayout));
+    // One frame per hand, so a frame never spans the divider between the bands.
+    for (const hand of ['RH', 'LH'] as const) {
+      const rects: BlockRect[] = [];
+      for (const note of model.notes) {
+        if (note.hand === hand && a.noteIds.includes(note.id)) {
+          rects.push(noteBlockRect(note, model.subLanes.get(note.id), model.vLayout));
+        }
       }
+      if (rects.length === 0) continue;
+
+      const pad = IMPOSSIBLE_BOX_PAD;
+      const left = Math.min(...rects.map((r) => r.x)) - pad;
+      const top = Math.min(...rects.map((r) => r.y)) - pad;
+      const right = Math.max(...rects.map((r) => r.x + r.w)) + pad;
+      const bottom = Math.max(...rects.map((r) => r.y + r.h)) + pad;
+
+      ctx.save();
+      ctx.setLineDash([5, 3]);
+      ctx.lineWidth = IMPOSSIBLE_BOX_WIDTH;
+      ctx.strokeStyle = model.palette.diffImpossibleBg;
+      roundRectPath(ctx, left, top, right - left, bottom - top, NOTE_RADIUS + 2);
+      ctx.stroke();
+      ctx.restore();
     }
-    if (rects.length === 0) continue;
-
-    const pad = IMPOSSIBLE_BOX_PAD;
-    const left = Math.min(...rects.map((r) => r.x)) - pad;
-    const top = Math.min(...rects.map((r) => r.y)) - pad;
-    const right = Math.max(...rects.map((r) => r.x + r.w)) + pad;
-    const bottom = Math.max(...rects.map((r) => r.y + r.h)) + pad;
-
-    ctx.save();
-    ctx.setLineDash([5, 3]);
-    ctx.lineWidth = IMPOSSIBLE_BOX_WIDTH;
-    ctx.strokeStyle = model.palette.diffImpossibleBg;
-    roundRectPath(ctx, left, top, right - left, bottom - top, NOTE_RADIUS + 2);
-    ctx.stroke();
-    ctx.restore();
   }
 }
 
@@ -646,9 +662,12 @@ function pillColors(p: Palette, level: DifficultyLevel): { bg: string; ink: stri
   return { bg: p.diffImpossibleBg, ink: p.diffImpossibleInk, border: p.diffImpossibleBg };
 }
 
+/** Which pill survives when two chords are too close for both (SPEC-v4 §5.3). */
+const PILL_RANK: Record<DifficultyLevel, number> = { easy: 0, medium: 1, hard: 2, impossible: 3 };
+
 /**
  * Difficulty pills along the bottom of the status band, one per simultaneous cluster,
- * anchored at the cluster's left edge (SPEC-v3 §6.4).
+ * anchored at the cluster's left edge (SPEC-v3 §6.4). Pills never cover each other.
  */
 function drawDifficultyPills(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void {
   const p = model.palette;
@@ -657,10 +676,13 @@ function drawDifficultyPills(ctx: CanvasRenderingContext2D, model: SheetRenderMo
   ctx.font = PILL_FONT;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  for (const a of model.assessments) {
-    const colours = pillColors(p, a.level);
+  const pills = model.assessments.map((a) => {
     const w = ctx.measureText(a.badge).width + PILL_PAD_X * 2;
     const x = clamp(a.x, CONTENT_X, Math.max(CONTENT_X, model.cssWidth - w - 2));
+    return { a, x, w, rank: PILL_RANK[a.level] };
+  });
+  for (const { a, x, w } of fitPills(pills)) {
+    const colours = pillColors(p, a.level);
 
     roundRectPath(ctx, x, y, w, PILL_H, PILL_H / 2);
     ctx.fillStyle = colours.bg;
@@ -695,12 +717,13 @@ function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
   const g = model.ghost;
   if (!g) return;
   const p = model.palette;
-  const block = slotBlockY(g.slotKey, 0, model.vLayout);
+  const block = noteRowSpan({ midi: g.midi, hand: g.bandHand }, undefined, model.vLayout);
+  const isBlack = isBlackKey(g.midi);
 
   ctx.save();
   ctx.globalAlpha = GHOST_ALPHA;
   roundRectPath(ctx, g.x, block.y, g.width, block.h, NOTE_RADIUS);
-  ctx.fillStyle = noteFill(p, g.isBlack, g.hand);
+  ctx.fillStyle = noteFill(p, isBlack, g.hand);
   ctx.fill();
   ctx.restore();
 
@@ -715,7 +738,7 @@ function drawGhost(ctx: CanvasRenderingContext2D, model: SheetRenderModel): void
   ctx.save();
   ctx.globalAlpha = GHOST_LABEL_ALPHA;
   ctx.font = NOTE_LABEL_FONT;
-  ctx.fillStyle = labelInk(p, g.isBlack);
+  ctx.fillStyle = labelInk(p, isBlack);
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillText(g.label, g.x + LABEL_PADDING_X, block.y + block.h / 2);

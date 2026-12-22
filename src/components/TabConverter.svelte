@@ -14,14 +14,13 @@
     MIN_FRET,
     alignLyricWords,
     fretToMidi,
-    handForMidi,
     inlayKind,
     parseAsciiTab,
     parseQuickNotation,
     tuningNoteLabels,
     type TuningStrings,
   } from '../lib/guitar';
-  import { applyAutoHands } from '../lib/ergonomics';
+  import { assignHands } from '../lib/ergonomics';
   import { playNote, resumeAudio, startPlayback } from '../lib/audio';
   import type { Hand, NoteSpan, PlaybackHandle, SheetLine } from '../lib/types';
 
@@ -55,7 +54,6 @@
     stringNumber: number;
     fret: number;
     midi: number;
-    hand: Hand;
   }
 
   interface Entry {
@@ -88,27 +86,13 @@
   /** Note names of the open strings: `lowToHigh` for the tuners, `highToLow` for the fretboard rows (SPEC-v3 §7.1). */
   const tuningLabels = $derived(tuningNoteLabels(tuning, store.activeAccidental));
 
-  function handFor(midi: number): Hand {
-    return handMode === 'auto' ? handForMidi(midi) : handMode;
-  }
-
   /**
-   * Hands for notes sounding at the given x positions. In Auto mode, notes that share an x form
-   * one chord and are split between the hands (SPEC-v3 §7.3).
+   * Hands for notes sounding at the given x positions. In Auto mode they are decided together, as
+   * one passage (SPEC-v4 §3).
    */
-  function assignHands(items: ReadonlyArray<{ midi: number; x: number }>): Hand[] {
-    const spans: NoteSpan[] = items.map((item, i) => ({
-      id: String(i),
-      midi: item.midi,
-      x: item.x,
-      width: DEFAULT_NOTE_WIDTH,
-      accidental: store.activeAccidental,
-      hand: handForMidi(item.midi),
-    }));
+  function handsFor(items: ReadonlyArray<{ midi: number; x: number }>): Hand[] {
     const mode = handMode;
-    if (mode === 'auto') applyAutoHands(spans);
-    else for (const span of spans) span.hand = mode;
-    return spans.map((span) => span.hand);
+    return mode === 'auto' ? assignHands(items) : items.map(() => mode);
   }
 
   function labelOf(midi: number): string {
@@ -148,7 +132,7 @@
   /** String 1 is the highest string, String 6 the lowest. The default is the low E. */
   let picker = $state({ stringNumber: 6, fret: 0 });
   const pickerMidi = $derived(fretToMidi(tuning, picker.stringNumber, picker.fret, capo, octaveShift));
-  const pickerHand = $derived(handFor(pickerMidi));
+  const pickerHand = $derived(handsFor([{ midi: pickerMidi, x: 0 }])[0]);
 
   function playPicker(): void {
     void resumeAudio();
@@ -197,7 +181,6 @@
           stringNumber: c.stringNumber,
           fret: c.fret,
           midi: c.midi,
-          hand: handFor(c.midi),
         })),
       }),
     ),
@@ -215,7 +198,7 @@
 
   /** Hands of the resolved results. Without arpeggio they all sound together, so they form one chord. */
   const quickHands = $derived(
-    assignHands(resolved.map((r, i) => ({ midi: r.chosen.midi, x: arpeggio ? i * ARPEGGIO_STEP_PX : 0 }))),
+    handsFor(resolved.map((r, i) => ({ midi: r.chosen.midi, x: arpeggio ? i * ARPEGGIO_STEP_PX : 0 }))),
   );
 
   function onQueryInput(): void {

@@ -87,6 +87,12 @@
     });
   });
 
+  // Every line shows the toolbar octave, so its rows change with it.
+  $effect(() => {
+    void store.activeOctave;
+    untrack(() => controller?.refresh());
+  });
+
   // Playhead: only the lane that holds the playing line shows it.
   let shownPlayhead: number | null = null;
   $effect(() => {
@@ -104,7 +110,7 @@
   class="card lane"
   class:is-active={store.activeLineId === lineId}
   aria-label={`Line ${index + 1}`}
-  onpointerdowncapture={() => store.setActiveLine(lineId)}
+  onpointerdown={() => store.setActiveLine(lineId)}
 >
   <header class="lane-head">
     <div class="head-left">
@@ -123,6 +129,14 @@
         aria-label={isPlayingHere ? `Stop line ${index + 1}` : `Play line ${index + 1} only`}
         onclick={togglePlayLine}
       >{isPlayingHere ? '■ Stop' : '▶ Line'}</button>
+      {#if noteCount > 0}
+        <button
+          type="button"
+          class="lane-btn"
+          title="Choose RH or LH for every note of this line again. With two or more notes selected, only those change."
+          onclick={() => store.autoHands(lineId)}
+        >Auto Hands</button>
+      {/if}
       {#if canAlign}
         <button
           type="button"
@@ -141,6 +155,10 @@
       {/if}
     </div>
   </header>
+
+  <div class="scroller" bind:this={scroller}>
+    <canvas bind:this={canvas} aria-label={`Note sheet for line ${index + 1}`}></canvas>
+  </div>
 
   {#if selected}
     <div class="inspector" role="group" aria-label="Selected note">
@@ -161,10 +179,6 @@
       </button>
     </div>
   {/if}
-
-  <div class="scroller" bind:this={scroller}>
-    <canvas bind:this={canvas} aria-label={`Note sheet for line ${index + 1}`}></canvas>
-  </div>
 </section>
 
 <style>
@@ -249,7 +263,7 @@
     gap: 8px;
     padding: 6px 10px;
     background: var(--bg-surface);
-    border-bottom: var(--border-ink);
+    border-top: var(--border-ink);
   }
 
   .note-chip {

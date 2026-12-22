@@ -13,7 +13,7 @@ interface ChordType {
 }
 
 /** Chord qualities the detector knows. Order matters only for ties; the first exact match wins. */
-const CHORD_TYPES: readonly ChordType[] = [
+export const CHORD_TYPES: readonly ChordType[] = [
   { suffix: '', intervals: [0, 4, 7], fifthOptional: true },
   { suffix: 'm', intervals: [0, 3, 7], fifthOptional: true },
   { suffix: '7', intervals: [0, 4, 7, 10], fifthOptional: true },

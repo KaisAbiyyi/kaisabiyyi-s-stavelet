@@ -50,7 +50,7 @@
 <style>
   /*
    * Desktop: a fixed card on the right, clear of the sheet (SPEC-v3 §8.1). The top edge sits below
-   * the measured toolbar (--toolbar-h, set by Toolbar), so the two-row header is never covered.
+   * the measured toolbar (--toolbar-h, set by Toolbar), so the header is never covered, on one row or two.
    * With no measurement yet, the fallback gives the spec's 68px.
    */
   .dock {
