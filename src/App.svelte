@@ -2,7 +2,16 @@
   import Toolbar from './components/Toolbar.svelte';
   import StudioDock from './components/StudioDock.svelte';
   import SheetLane from './components/SheetLane.svelte';
+  import Practice from './components/Practice.svelte';
   import { store } from './lib/store.svelte';
+
+  /** Practice replaces the editor and has its own keys (SPEC-v4 §2). */
+  let mode = $state<'edit' | 'practice'>('edit');
+
+  function setMode(next: 'edit' | 'practice'): void {
+    store.stopPlayback();
+    mode = next;
+  }
 
   /** Space and the toolbar button share one playback: from the active line to the end, or stop (§8, §7 Space). */
   function togglePlay(): void {
@@ -30,7 +39,8 @@
   }
 
   function onKeydown(event: KeyboardEvent): void {
-    if (isTextEntry(event.target)) return;
+    // Editing shortcuts do nothing in Practice.
+    if (mode === 'practice' || isTextEntry(event.target)) return;
 
     const modifier = event.ctrlKey || event.metaKey;
     if (modifier && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'z') {
@@ -62,23 +72,29 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div class="app">
-  <Toolbar playing={store.playing} onTogglePlay={togglePlay} />
+  <Toolbar {mode} onModeChange={setMode} playing={store.playing} onTogglePlay={togglePlay} />
 
-  <main class="workspace" class:docked={store.dockOpen}>
-    <section class="sheet-stack" aria-label="Sheet lines">
-      {#each store.lines as line (line.id)}
-        <SheetLane lineId={line.id} />
-      {/each}
+  {#if mode === 'practice'}
+    <Practice onExit={() => setMode('edit')} />
 
-      <button type="button" class="btn add-line" onclick={() => store.addLine()}>+ Add New Line</button>
-    </section>
+    <footer class="legend mono">→ Next · ← Previous · Space: Play or Stop Section</footer>
+  {:else}
+    <main class="workspace" class:docked={store.dockOpen}>
+      <section class="sheet-stack" aria-label="Sheet lines">
+        {#each store.lines as line (line.id)}
+          <SheetLane lineId={line.id} />
+        {/each}
 
-    <StudioDock />
-  </main>
+        <button type="button" class="btn add-line" onclick={() => store.addLine()}>+ Add New Line</button>
+      </section>
 
-  <footer class="legend mono">
-    Click: Add · Drag Edge: Resize · Ctrl + Edge: Stretch Lyric · Drag Lyric Word: Move (Shift: with the rest) · Scroll on Note: Octave · A: #/b · H: Hand · Space: Play · Ctrl+Z: Undo
-  </footer>
+      <StudioDock />
+    </main>
+
+    <footer class="legend mono">
+      Click a Row: Add that pitch · Drag Note: Time and Pitch · Drag Edge: Resize · Ctrl + Edge: Stretch Lyric · Drag Lyric Word: Move (Shift: with the rest) · Scroll on Note: Octave · A: #/b · H: Hand · Space: Play · Ctrl+Z: Undo
+    </footer>
+  {/if}
 </div>
 
 <style>

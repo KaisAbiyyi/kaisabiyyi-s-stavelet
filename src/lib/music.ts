@@ -1,24 +1,11 @@
-// Keyline — 7-row grid, magnetic border snapping, MIDI range and labels (SPEC.md §6.1, §6.2).
+// Keyline — sheet origin, rhythmic snap, MIDI range and labels (SPEC.md §6.2; SPEC-v3 §5.1).
 
-import type { AccidentalPref, PitchSlot, SnapDivision } from './types';
-
-// ---- Grid constants (§6.1) -------------------------------------------------
-
-export const ROW_COUNT = 7;
-export const ROW_HEIGHT = 28;
-/** Total 7-row grid height in px (196). */
-export const GRID_HEIGHT = ROW_COUNT * ROW_HEIGHT;
-/** Magnetic zone (fraction of a row) near valid black-key borders. */
-export const SNAP_RATIO = 0.22;
-/** Rows whose bottom border carries a black key (C|C#, D|D#, F|F#, G|G#, A|A#). */
-export const SHARP_AFTER_ROWS: ReadonlySet<number> = new Set([0, 1, 3, 4, 5]);
-/** Pitch class of each natural row, top (C) to bottom (B). */
-export const NATURAL_PC: readonly number[] = [0, 2, 4, 5, 7, 9, 11];
+import type { AccidentalPref, SnapDivision } from './types';
 
 // ---- Sheet origin and rhythmic grid (SPEC-v3 §5.1) -------------------------
 // The origin lives here, not in layout.ts, so snapX can use CONTENT_X without a circular import.
 
-/** Left gutter that displays row labels C..B. */
+/** Left gutter that displays the piano keys. */
 export const GUTTER_W = 36;
 /** Sheet content origin (x of the first lyric character / note at x = 0). */
 export const CONTENT_X = GUTTER_W + 16; // 52
@@ -137,18 +124,6 @@ export function shiftOctave(midi: number, delta: number): number {
   return clampMidi(midiFromOctave(octave, pc));
 }
 
-/** Keeps the octave and changes the pitch class (body drag), clamping the octave if needed. */
-export function withPitchClass(midi: number, pitchClass: number): number {
-  const octave = clampOctave(pitchClass, octaveFromMidi(midi));
-  return clampMidi(midiFromOctave(octave, pitchClass));
-}
-
-/** MIDI for a grid slot at the given active octave (new-note placement). */
-export function midiForSlot(slot: Pick<PitchSlot, 'pitchClass'>, octave: number): number {
-  const pc = slot.pitchClass;
-  return clampMidi(midiFromOctave(clampOctave(pc, octave), pc));
-}
-
 // ---- Labels ----------------------------------------------------------------
 
 /** Pitch-class name. Natural notes ignore the accidental preference. */
@@ -161,58 +136,4 @@ export function pitchClassLabel(pitchClass: number, accidental: AccidentalPref =
 export function midiLabel(midi: number, accidental: AccidentalPref = 'sharp'): string {
   const pc = pitchClassFromMidi(midi);
   return `${pitchClassLabel(pc, accidental)}${octaveFromMidi(midi)}`;
-}
-
-// ---- Grid mapping ----------------------------------------------------------
-
-/**
- * Maps a local Y coordinate inside the 196px grid to a pitch slot (§6.1).
- * Black keys snap to the border between two rows when the pointer is within
- * SNAP_RATIO of that border.
- */
-export function yToPitchSlot(localY: number): PitchSlot {
-  const y = clamp(Number.isFinite(localY) ? localY : 0, 0, GRID_HEIGHT - 0.01);
-  const rawRow = Math.floor(y / ROW_HEIGHT);
-  const frac = (y % ROW_HEIGHT) / ROW_HEIGHT;
-
-  if (frac >= 1 - SNAP_RATIO && SHARP_AFTER_ROWS.has(rawRow)) {
-    return {
-      pitchClass: NATURAL_PC[rawRow] + 1,
-      isBlack: true,
-      centerY: (rawRow + 1) * ROW_HEIGHT,
-      slotKey: rawRow + 0.5,
-    };
-  }
-  if (frac <= SNAP_RATIO && SHARP_AFTER_ROWS.has(rawRow - 1)) {
-    return {
-      pitchClass: NATURAL_PC[rawRow - 1] + 1,
-      isBlack: true,
-      centerY: rawRow * ROW_HEIGHT,
-      slotKey: rawRow - 0.5,
-    };
-  }
-  return {
-    pitchClass: NATURAL_PC[rawRow],
-    isBlack: false,
-    centerY: (rawRow + 0.5) * ROW_HEIGHT,
-    slotKey: rawRow,
-  };
-}
-
-/**
- * Inverse of yToPitchSlot for a pitch class: the grid slot (row or border)
- * where that pitch class is drawn.
- */
-export function slotForPitchClass(pitchClass: number): { slotKey: number; centerY: number; isBlack: boolean } {
-  if (isBlackPitchClass(pitchClass)) {
-    const row = NATURAL_PC.indexOf(pitchClass - 1);
-    return { slotKey: row + 0.5, centerY: (row + 1) * ROW_HEIGHT, isBlack: true };
-  }
-  const row = NATURAL_PC.indexOf(pitchClass);
-  return { slotKey: row, centerY: (row + 0.5) * ROW_HEIGHT, isBlack: false };
-}
-
-/** slotKey of a MIDI note (used for overlap sub-lane grouping). */
-export function slotKeyForMidi(midi: number): number {
-  return slotForPitchClass(pitchClassFromMidi(midi)).slotKey;
 }

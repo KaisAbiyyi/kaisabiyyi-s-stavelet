@@ -15,7 +15,7 @@ import {
 } from './layout';
 import type { TextMeasurer } from './layout';
 import { clamp, clampMidi, snapWidth, snapX } from './music';
-import { handForMidi } from './guitar';
+import { assignHands } from './ergonomics';
 import { resumeAudio, startPlayback } from './audio';
 import type { LaneHost } from './canvas/controller';
 import type {
@@ -224,14 +224,14 @@ export function createDemoSong(): SongProject {
         { midi: 60, charIndex: 0 },
         // A#4 black key, RH, on "n"
         { midi: 70, charIndex: 3, accidental: 'sharp' },
-        // G4 natural, LH, on "e"; the note is widened to cover the 40px stretch after it
-        { midi: 67, charIndex: 6, width: DEFAULT_NOTE_WIDTH + 40, hand: 'LH' },
+        // G3 natural, LH, on "e"; the note is widened to cover the 40px stretch after it
+        { midi: 55, charIndex: 6, width: DEFAULT_NOTE_WIDTH + 40, hand: 'LH' },
       ]),
       buildLine('demo-line-2', 'little star', {}, [
         // F#4 black key, RH, on "l"
         { midi: 66, charIndex: 0, accidental: 'sharp' },
-        // E4 natural, LH, on "s"
-        { midi: 64, charIndex: 7, hand: 'LH' },
+        // E3 natural, LH, on "s"
+        { midi: 52, charIndex: 7, hand: 'LH' },
       ]),
     ],
   };
@@ -359,7 +359,7 @@ class SongStore {
       getLine: () => this.findLine(lineId) ?? detached,
       getContainerWidth: containerWidth,
       getActiveOctave: () => this.activeOctave,
-      getActiveHand: (midi) => this.handFor(midi),
+      getForcedHand: () => (this.handMode === 'auto' ? null : this.handMode),
       getActiveAccidental: () => this.activeAccidental,
       getSnapDivision: () => this.snapDivision,
       beginEdit: () => this.beginEdit(),
@@ -604,7 +604,7 @@ class SongStore {
       x,
       width: snapWidth(DEFAULT_NOTE_WIDTH, division),
       accidental: this.activeAccidental,
-      hand: this.handFor(midi),
+      hand: this.handForNewNote(line, clampMidi(midi), x),
     });
     this.endEdit(true);
     return true;
@@ -618,9 +618,36 @@ class SongStore {
     this.handMode = mode;
   }
 
-  /** Hand for a new note at `midi` under the current hand mode. */
-  handFor(midi: number): Hand {
-    return this.handMode === 'auto' ? handForMidi(midi) : this.handMode;
+  /** Hand for a note about to be added to `line`. In Auto the notes already there keep their hands. */
+  private handForNewNote(line: SheetLine, midi: number, x: number): Hand {
+    if (this.handMode !== 'auto') return this.handMode;
+    const context = line.notes.map((n) => ({ midi: n.midi, x: n.x, fixed: n.hand }));
+    return assignHands([...context, { midi, x }])[context.length];
+  }
+
+  /**
+   * Reassigns the hands of a line (SPEC-v4 §3.2). With two or more of its notes selected only those
+   * change, and the others count as fixed context. One undo step. Returns false when nothing changes.
+   */
+  autoHands(lineId: string): boolean {
+    const line = this.findLine(lineId);
+    if (!line || line.notes.length === 0) return false;
+    const picked = this.selectedLineId === lineId && this.selectedNoteIds.length > 1 ? this.selectedNoteIds : null;
+    const hands = assignHands(
+      line.notes.map((n) => ({
+        midi: n.midi,
+        x: n.x,
+        ...(picked && !picked.includes(n.id) ? { fixed: n.hand } : {}),
+      })),
+    );
+    if (line.notes.every((n, i) => n.hand === hands[i])) return false;
+
+    this.beginEdit();
+    line.notes.forEach((note, i) => {
+      note.hand = hands[i];
+    });
+    this.endEdit(true);
+    return true;
   }
 
   /**

@@ -1,30 +1,34 @@
 // Keyline — lyric measurement, non-destructive stretch math, overlap sub-lanes (SPEC.md §6.3, §6.4).
 // Everything here is pure: canvas access is injected via a TextMeasurer so the math is testable.
 
-import type { CharLayout, NoteSpan, PitchSlot, RowBand, SheetLine, SubLaneAssignment, VerticalLayout } from './types';
+import type {
+  BandRanges,
+  CharLayout,
+  GridBand,
+  Hand,
+  NoteSpan,
+  PitchRange,
+  SheetLine,
+  SubLaneAssignment,
+  VerticalLayout,
+} from './types';
 import {
   CONTENT_X,
-  GRID_HEIGHT,
   GUTTER_W,
-  NATURAL_PC,
-  ROW_COUNT,
-  ROW_HEIGHT,
-  SHARP_AFTER_ROWS,
+  MIDI_MAX,
+  MIDI_MIN,
   clamp,
-  slotKeyForMidi,
+  midiFromOctave,
 } from './music';
 
 // ---- Canvas geometry (§6.3) ------------------------------------------------
 
 // GUTTER_W and CONTENT_X are defined in music.ts (snapX needs the origin); re-exported for layout callers.
 export { CONTENT_X, GUTTER_W };
-/** 1.5px divider drawn under the 7-row grid. */
+/** 1.5px divider drawn under the grid. */
 export const DIVIDER_HEIGHT = 1.5;
-/** Lyric strip below the grid (y = 196..240). */
-export const LYRIC_STRIP_Y = GRID_HEIGHT; // 196
+/** Lyric strip below the grid. */
 export const LYRIC_STRIP_HEIGHT = 44;
-/** Total canvas height: grid + lyric strip (240). */
-export const CANVAS_HEIGHT = GRID_HEIGHT + LYRIC_STRIP_HEIGHT;
 /** Lyric measurement font (§6.3). */
 export const LYRIC_FONT = "500 16px 'Plus Jakarta Sans', sans-serif";
 
@@ -47,26 +51,22 @@ export const STRETCH_CLEAR_THRESHOLD = 0.5;
 /** Downstream notes are notes with x >= startNoteRight - this tolerance. */
 export const DOWNSTREAM_TOLERANCE = 2;
 
-// ---- Overlap sub-lanes (§6.4) ----------------------------------------------
+// ---- True-pitch grid (SPEC-v4 §1) ------------------------------------------
 
-/** Height available inside a row for note blocks: ROW_HEIGHT - 4 (24px). */
-export const NOTE_BAND_HEIGHT = ROW_HEIGHT - 4;
-
-/** Status strip above row C that carries the difficulty pills (SPEC-v3 §6.4). Never covers notes. */
+/** One row per semitone, higher pitch higher on screen. */
+export const ROW_H = 14;
+/** Status strip above the grid that carries the difficulty pills. Never covers notes. */
 export const HEADER_BAND_H = 22;
-
-// ---- Dynamic vertical layout (SPEC-v2 A.2) ---------------------------------
-
-/** Fixed height of every note block; the monospace label always fits (SPEC-v2 A.1). */
-export const NOTE_BLOCK_HEIGHT = 24;
-/** Vertical gap between stacked note blocks. */
-export const SUB_LANE_GAP = 3;
-/** Distance from one sub-lane's top to the next: 27px. */
-export const SUB_LANE_STEP = NOTE_BLOCK_HEIGHT + SUB_LANE_GAP;
-/** Padding above and below stacked blocks in an expanded natural row (2px each). */
-export const ROW_PAD_Y = 2;
-/** Fixed pixel magnetic radius around valid black-key borders (replaces SNAP_RATIO for v2). */
-export const SNAP_PX = 6;
+/** Divider strip between the right-hand band (top) and the left-hand band. */
+export const BAND_GAP = 14;
+/** Space above and below a note block inside its row. */
+const ROW_PAD_Y = 1;
+/** Semitones shown above the highest and below the lowest note of a band. */
+const RANGE_PAD = 1;
+/** Fewest rows of a band that has something to show. */
+const MIN_ROWS = 8;
+/** Rows of a band with no notes. */
+const EMPTY_ROWS = 5;
 
 // ---- Canvas width (§6.3) ---------------------------------------------------
 
@@ -525,29 +525,29 @@ export function removeNoteWithStretchCleanup(line: SheetLine, noteId: string, me
 // ---- Overlap sub-lane stacking (§6.4) --------------------------------------
 
 /**
- * Greedy sub-lane assignment. Notes are grouped by slotKey; within a group,
+ * Greedy sub-lane assignment. Notes are grouped by hand band and pitch; within a group,
  * each cluster of mutually overlapping X ranges gets lanes 0..n-1 and a shared
  * subLaneCount. Notes that overlap nothing get subLane 0 / subLaneCount 1.
  */
 export function assignSubLanes(notes: readonly NoteSpan[]): Map<string, SubLaneAssignment> {
   const result = new Map<string, SubLaneAssignment>();
 
-  const bySlot = new Map<number, NoteSpan[]>();
+  const byRow = new Map<string, NoteSpan[]>();
   for (const n of notes) {
-    const key = slotKeyForMidi(n.midi);
-    const list = bySlot.get(key);
+    const key = `${n.hand}${n.midi}`;
+    const list = byRow.get(key);
     if (list) list.push(n);
-    else bySlot.set(key, [n]);
+    else byRow.set(key, [n]);
   }
 
-  for (const [slotKey, list] of bySlot) {
+  for (const list of byRow.values()) {
     const sorted = [...list].sort((a, b) => a.x - b.x || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
     let cluster: NoteSpan[] = [];
     let clusterEnd = Number.NEGATIVE_INFINITY;
 
     const flush = () => {
-      if (cluster.length > 0) assignClusterLanes(cluster, slotKey, result);
+      if (cluster.length > 0) assignClusterLanes(cluster, result);
       cluster = [];
     };
 
@@ -568,11 +568,7 @@ export function assignSubLanes(notes: readonly NoteSpan[]): Map<string, SubLaneA
   return result;
 }
 
-function assignClusterLanes(
-  cluster: NoteSpan[],
-  slotKey: number,
-  out: Map<string, SubLaneAssignment>,
-): void {
+function assignClusterLanes(cluster: NoteSpan[], out: Map<string, SubLaneAssignment>): void {
   // cluster is sorted by x. A note takes the first lane that is free at its start.
   const laneEnds: number[] = [];
   const lanes: number[] = [];
@@ -588,24 +584,25 @@ function assignClusterLanes(
   }
   const count = laneEnds.length;
   cluster.forEach((n, i) => {
-    out.set(n.id, { subLane: lanes[i], subLaneCount: count, slotKey });
+    out.set(n.id, { subLane: lanes[i], subLaneCount: count });
   });
 }
 
+// ---- Difficulty pills (SPEC-v4 §5.3) ---------------------------------------
+
+/** Free space kept between two pills. */
+const PILL_GAP = 2;
+
 /**
- * Vertical placement of a note block inside its row band.
- * blockH = (ROW_HEIGHT - 4) / subLaneCount, stacked from the top of the band.
- * centerY is the slot centre from yToPitchSlot / slotForPitchClass.
+ * The pills that fit without covering each other. Higher ranks are placed first, so where there is
+ * no room the harder chord keeps its pill; equal ranks go left to right.
  */
-export function subLaneRect(
-  centerY: number,
-  subLane: number,
-  subLaneCount: number,
-): { y: number; h: number } {
-  const count = Math.max(1, subLaneCount);
-  const bandTop = centerY - NOTE_BAND_HEIGHT / 2;
-  const blockH = NOTE_BAND_HEIGHT / count;
-  return { y: bandTop + subLane * blockH, h: blockH };
+export function fitPills<T extends { x: number; w: number; rank: number }>(pills: readonly T[]): T[] {
+  const placed: T[] = [];
+  for (const pill of [...pills].sort((a, b) => b.rank - a.rank || a.x - b.x)) {
+    if (placed.every((p) => pill.x >= p.x + p.w + PILL_GAP || p.x >= pill.x + pill.w + PILL_GAP)) placed.push(pill);
+  }
+  return placed;
 }
 
 // ---- Canvas width (§6.3) ---------------------------------------------------
@@ -628,85 +625,87 @@ export function computeCanvasWidth(
   return Math.max(containerWidth, computeMaxContentRight(notes, charLayout) + CANVAS_TRAILING_PAD);
 }
 
-// ---- Dynamic vertical layout (SPEC-v2 A.4, A.5) ----------------------------
+// ---- Pitch ranges and row geometry (SPEC-v4 §1) ----------------------------
+// The only place that maps rows to y and y to rows: painting, ghost, marquee and hit testing use it.
 
 /**
- * Computes row bands from the sub-lane assignments. A natural row grows with its
- * stacked notes; a black-key border gets an extra seam only when it has 2+ stacked notes.
+ * Range of one band: its notes plus RANGE_PAD, joined with the active octave when given, at
+ * least MIN_ROWS rows. With neither, EMPTY_ROWS rows from `emptyLow`. Always inside 21..108.
  */
-export function computeVerticalLayout(subLanes: ReadonlyMap<string, SubLaneAssignment>): VerticalLayout {
-  const natLanes = [1, 1, 1, 1, 1, 1, 1];
-  const blackLanes = [0, 0, 0, 0, 0, 0, 0];
-
-  for (const { slotKey, subLaneCount } of subLanes.values()) {
-    if (Number.isInteger(slotKey)) {
-      natLanes[slotKey] = Math.max(natLanes[slotKey], subLaneCount);
-    } else {
-      const r = Math.floor(slotKey);
-      blackLanes[r] = Math.max(blackLanes[r], subLaneCount);
-    }
+function bandRange(pitches: readonly number[], emptyLow: number, octave: number | null): PitchRange {
+  const hasNotes = pitches.length > 0;
+  let low = hasNotes ? Math.min(...pitches) - RANGE_PAD : emptyLow;
+  let high = hasNotes ? Math.max(...pitches) + RANGE_PAD : emptyLow + EMPTY_ROWS - 1;
+  if (octave !== null) {
+    low = Math.min(low, midiFromOctave(octave, 0));
+    high = Math.max(high, midiFromOctave(octave, 11));
   }
+  low = clamp(low, MIDI_MIN, MIDI_MAX);
+  high = clamp(high, MIDI_MIN, MIDI_MAX);
 
-  const rows: RowBand[] = [];
-  let y = HEADER_BAND_H;
-  for (let row = 0; row < ROW_COUNT; row++) {
-    const lanes = natLanes[row];
-    const height = lanes * SUB_LANE_STEP + 1;
-    const bLanes = SHARP_AFTER_ROWS.has(row) ? blackLanes[row] : 0;
-    const seamAfterHeight = bLanes >= 2 ? (bLanes - 1) * SUB_LANE_STEP : 0;
-    const borderAfterY = y + height + seamAfterHeight / 2;
-    rows.push({ row, top: y, height, lanes, seamAfterHeight, blackLanesAfter: bLanes, borderAfterY });
-    y += height + seamAfterHeight;
+  const minRows = hasNotes || octave !== null ? MIN_ROWS : EMPTY_ROWS;
+  const missing = minRows - (high - low + 1);
+  if (missing > 0) {
+    low = clamp(low - Math.floor(missing / 2), MIDI_MIN, MIDI_MAX - minRows + 1);
+    high = low + minRows - 1;
   }
-
-  return { rows, gridHeight: y, lyricStripY: y, canvasHeight: y + LYRIC_STRIP_HEIGHT };
+  return { low, high };
 }
 
 /**
- * Top-left Y and height (always NOTE_BLOCK_HEIGHT) of a note block in the dynamic layout.
- * Natural rows stack downward from the row top; black-key blocks are centred on the border
- * and stack around the seam midpoint.
+ * Pitch range of both hand bands. `activeOctave`, the toolbar octave, widens the RH band from
+ * octave 4 up, otherwise the LH band. Every line includes it; null leaves it out.
  */
-export function slotBlockY(slotKey: number, subLane: number, vLayout: VerticalLayout): { y: number; h: number } {
-  if (Number.isInteger(slotKey)) {
-    const band = vLayout.rows[slotKey];
-    const lane = Math.min(subLane, Math.max(0, band.lanes - 1));
-    return { y: band.top + ROW_PAD_Y + lane * SUB_LANE_STEP, h: NOTE_BLOCK_HEIGHT };
-  }
-
-  const band = vLayout.rows[Math.floor(slotKey)];
-  const count = Math.max(1, band.blackLanesAfter);
-  const lane = Math.min(subLane, count - 1);
-  const stackHeight = count * NOTE_BLOCK_HEIGHT + (count - 1) * SUB_LANE_GAP;
-  const stackTop = band.borderAfterY - stackHeight / 2;
-  return { y: stackTop + lane * SUB_LANE_STEP, h: NOTE_BLOCK_HEIGHT };
+export function computePitchRanges(
+  notes: readonly Pick<NoteSpan, 'midi' | 'hand'>[],
+  activeOctave: number | null,
+): BandRanges {
+  const pitches = (hand: Hand) => notes.filter((n) => n.hand === hand).map((n) => n.midi);
+  const rhOctave = activeOctave !== null && activeOctave >= 4;
+  return {
+    RH: bandRange(pitches('RH'), midiFromOctave(4, 0), rhOctave ? activeOctave : null),
+    LH: bandRange(pitches('LH'), midiFromOctave(3, 0), rhOctave ? null : activeOctave),
+  };
 }
 
-/**
- * Maps a local Y inside the dynamic grid to a pitch slot. Valid black-key borders are checked
- * first, within SNAP_PX of the row edge or across the seam; otherwise the natural row whose
- * band contains Y is returned.
- */
-export function yToPitchSlotInLayout(localY: number, vLayout: VerticalLayout): PitchSlot {
-  const y = clamp(Number.isFinite(localY) ? localY : 0, 0, vLayout.gridHeight - 0.01);
+/** Stacks the header, the RH band, the divider, the LH band and the lyric strip. */
+export function computeVerticalLayout(ranges: BandRanges): VerticalLayout {
+  const band = (hand: Hand, top: number): GridBand => {
+    const { low, high } = ranges[hand];
+    return { hand, low, high, top, height: (high - low + 1) * ROW_H };
+  };
+  const rh = band('RH', HEADER_BAND_H);
+  const lh = band('LH', rh.top + rh.height + BAND_GAP);
+  const gridHeight = lh.top + lh.height;
+  return { bands: { RH: rh, LH: lh }, gridHeight, lyricStripY: gridHeight, canvasHeight: gridHeight + LYRIC_STRIP_HEIGHT };
+}
 
-  for (const r of SHARP_AFTER_ROWS) {
-    const band = vLayout.rows[r];
-    const zoneTop = band.top + band.height - SNAP_PX;
-    const zoneBottom = band.top + band.height + band.seamAfterHeight + SNAP_PX;
-    if (y >= zoneTop && y < zoneBottom) {
-      return { pitchClass: NATURAL_PC[r] + 1, isBlack: true, centerY: band.borderAfterY, slotKey: r + 0.5 };
+/** Top Y of the row of `midi` inside a band. */
+export function rowTopY(band: GridBand, midi: number): number {
+  return band.top + (band.high - midi) * ROW_H;
+}
+
+/** The band and pitch of the row at `localY`, or null outside both bands. */
+export function yToCell(localY: number, vLayout: VerticalLayout): { hand: Hand; midi: number } | null {
+  for (const band of [vLayout.bands.RH, vLayout.bands.LH]) {
+    if (localY >= band.top && localY < band.top + band.height) {
+      return { hand: band.hand, midi: band.high - Math.floor((localY - band.top) / ROW_H) };
     }
   }
+  return null;
+}
 
-  let row = ROW_COUNT - 1;
-  for (let r = 0; r < ROW_COUNT; r++) {
-    const band = vLayout.rows[r];
-    if (y < band.top + band.height + band.seamAfterHeight) {
-      row = r;
-      break;
-    }
-  }
-  const band = vLayout.rows[row];
-  return { pitchClass: NATURAL_PC[row], isBlack: false, centerY: band.top + band.height / 2, slotKey: row };
+/** Semitones moved by a vertical drag of `dy` px that started `grabY` px below the top of a row. */
+export function dragSemitones(grabY: number, dy: number): number {
+  return Math.floor(grabY / ROW_H) - Math.floor((grabY + dy) / ROW_H);
+}
+
+/** Top and height of a note block: its row, shared between the sub-lanes of overlapping equal pitches. */
+export function noteRowSpan(
+  note: Pick<NoteSpan, 'midi' | 'hand'>,
+  sub: SubLaneAssignment | undefined,
+  vLayout: VerticalLayout,
+): { y: number; h: number } {
+  const h = (ROW_H - 2 * ROW_PAD_Y) / Math.max(1, sub?.subLaneCount ?? 1);
+  return { y: rowTopY(vLayout.bands[note.hand], note.midi) + ROW_PAD_Y + (sub?.subLane ?? 0) * h, h };
 }

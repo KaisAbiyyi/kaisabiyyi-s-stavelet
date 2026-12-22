@@ -37,9 +37,8 @@ export interface NoteSpan {
 /** Playability assessment of one simultaneous note cluster (SPEC-v3 §3, §6.3). */
 export interface ChordAssessment {
   id: string;
-  /** Horizontal span of this simultaneous note cluster. */
+  /** x of the first note of this cluster: where it is pressed. */
   x: number;
-  rightX: number;
   noteIds: string[];
   level: DifficultyLevel;
   lhCount: number;
@@ -72,17 +71,6 @@ export interface SongProject {
   lines: SheetLine[];
 }
 
-/** Result of mapping a local Y coordinate on the 7-row grid to a pitch slot (§6.1). */
-export interface PitchSlot {
-  /** 0..11, C = 0. */
-  pitchClass: number;
-  isBlack: boolean;
-  /** Vertical centre of the slot in px within the 196px grid. */
-  centerY: number;
-  /** Integer = natural row index (0..6); x.5 = black-key border between rows x and x+1. */
-  slotKey: number;
-}
-
 /** Per-character lyric placement (§6.3). */
 export interface CharLayout {
   char: string;
@@ -98,7 +86,6 @@ export interface CharLayout {
 export interface SubLaneAssignment {
   subLane: number;
   subLaneCount: number;
-  slotKey: number;
 }
 
 /** Playback frame reported to the renderer while a song plays (§8). */
@@ -124,33 +111,25 @@ export interface PlaybackHandle {
   stop(): void;
 }
 
-/** Vertical band of one natural row in the dynamic layout (SPEC-v2 A.3). */
-export interface RowBand {
-  /** Natural row index 0..6 (C..B). */
-  row: number;
-  /** Top Y of this natural row in CSS px. */
-  top: number;
-  /** Dynamic height of this natural row: lanes * 27 + 1 (28px for 1 lane, 55px for 2, 82px for 3). */
-  height: number;
-  /** Max simultaneous stacked natural notes in this row (min 1). */
-  lanes: number;
-  /**
-   * Extra vertical seam inserted AFTER this row when >= 2 black-key notes overlap
-   * on border `row + 0.5`. Always 0 when blackLanes <= 1 or row is not in SHARP_AFTER_ROWS.
-   */
-  seamAfterHeight: number;
-  /** Max simultaneous stacked black-key notes on border `row + 0.5` (0 if none). */
-  blackLanesAfter: number;
-  /**
-   * Vertical centre of border `row + 0.5` (the seam midpoint):
-   * `top + height + seamAfterHeight / 2`. Undefined/unused for row 6.
-   */
-  borderAfterY: number;
+/** Lowest and highest MIDI pitch shown by one hand band. */
+export interface PitchRange {
+  low: number;
+  high: number;
 }
 
-/** Dynamic vertical layout of the whole grid plus the lyric strip (SPEC-v2 A.3). */
+export type BandRanges = Record<Hand, PitchRange>;
+
+/** One hand band of the grid, a row per semitone with `high` at the top (SPEC-v4 §1). */
+export interface GridBand extends PitchRange {
+  hand: Hand;
+  /** Top Y in CSS px. */
+  top: number;
+  height: number;
+}
+
+/** Vertical layout of both hand bands plus the lyric strip. */
 export interface VerticalLayout {
-  rows: RowBand[]; // Always length 7 (indices 0..6)
+  bands: Record<Hand, GridBand>;
   gridHeight: number;
   lyricStripY: number; // Equals gridHeight
   canvasHeight: number; // gridHeight + LYRIC_STRIP_HEIGHT

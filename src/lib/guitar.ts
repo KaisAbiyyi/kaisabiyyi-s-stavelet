@@ -10,9 +10,9 @@ import {
   type TextMeasurer,
 } from './layout';
 import { clamp, clampMidi, midiLabel, pitchClassFromMidi } from './music';
-import { applyAutoHands } from './ergonomics';
+import { assignHands } from './ergonomics';
 import { detectChord } from './chords';
-import type { AccidentalPref, Hand, NoteSpan } from './types';
+import type { AccidentalPref, Hand } from './types';
 
 // ---- Tunings (B.1.1, B.1.2) -------------------------------------------------
 
@@ -37,8 +37,6 @@ export const GUITAR_TUNINGS: readonly GuitarTuning[] = [
   { id: 'open-g', name: 'Open G (D G D G B D)', strings: [38, 43, 50, 55, 59, 62] },
 ];
 
-/** Notes below Middle C (C4 = 60) use the left hand; C4 and above use the right hand. */
-const HAND_SPLIT_MIDI = 60;
 const MAX_CAPO = 12;
 
 /** Fretboard range (SPEC-v3 §7.3). */
@@ -59,10 +57,6 @@ export function inlayKind(fret: number): InlayKind {
   if (SINGLE_INLAY_FRETS.has(fret)) return 'single';
   if (DOUBLE_INLAY_FRETS.has(fret)) return 'double';
   return null;
-}
-
-export function handForMidi(midi: number): Hand {
-  return midi < HAND_SPLIT_MIDI ? 'LH' : 'RH';
 }
 
 /** stringNumber 6 is the lowest string, stored at index 0 of the tuning tuple. */
@@ -115,7 +109,6 @@ export interface QuickAlternative {
   stringNumber: number;
   fret: number;
   midi: number;
-  hand: Hand;
 }
 
 export interface QuickMatch extends QuickAlternative {
@@ -166,7 +159,7 @@ function parseQuickToken(
     const fret = Number(indexed[2]);
     if (fret > MAX_FRET) return null;
     const midi = fretToMidi(tuning, stringNumber, fret, capo, octaveShift);
-    return { token, stringNumber, fret, midi, hand: handForMidi(midi), alternatives: [] };
+    return { token, stringNumber, fret, midi, alternatives: [] };
   }
 
   const named = NOTE_NAME_TOKEN.exec(token);
@@ -181,7 +174,7 @@ function parseQuickToken(
   for (let stringNumber = 1; stringNumber <= 6; stringNumber++) {
     if (pitchClassFromMidi(openMidiForString(tuning, stringNumber)) !== pitchClass) continue;
     const midi = fretToMidi(tuning, stringNumber, fret, capo, octaveShift);
-    candidates.push({ stringNumber, fret, midi, hand: handForMidi(midi) });
+    candidates.push({ stringNumber, fret, midi });
   }
   if (candidates.length === 0) return null;
 
@@ -194,7 +187,6 @@ function parseQuickToken(
     stringNumber: primary.stringNumber,
     fret: primary.fret,
     midi: primary.midi,
-    hand: primary.hand,
     alternatives,
   };
 }
@@ -351,34 +343,6 @@ function scanTabLine(line: string, stringNumber: number, offset: number, out: Ta
 }
 
 /**
- * Runs applyAutoHands on each tab column separately: notes in one column sound together and form
- * a chord, while columns are sequential. Grouping the whole block would merge every column, because
- * neighbouring columns overlap horizontally at the default note width.
- */
-export function assignAutoHands(notes: ParsedTabNote[]): void {
-  const byColumn = new Map<number, ParsedTabNote[]>();
-  for (const note of notes) {
-    const group = byColumn.get(note.col);
-    if (group) group.push(note);
-    else byColumn.set(note.col, [note]);
-  }
-  for (const group of byColumn.values()) {
-    const spans: NoteSpan[] = group.map((note, i) => ({
-      id: String(i),
-      midi: note.midi,
-      x: note.x,
-      width: note.width,
-      accidental: note.accidental,
-      hand: note.hand,
-    }));
-    applyAutoHands(spans);
-    group.forEach((note, i) => {
-      note.hand = spans[i].hand;
-    });
-  }
-}
-
-/**
  * Parses 6-line ASCII tab blocks. Line 0 is string 1 (highest) and line 5 is string 6 (lowest).
  * Blocks are placed side by side with a 3-column gap, and x positions are pixel-scaled from the
  * leftmost column. Also detects the chord of every column with two or more notes, and places the
@@ -434,7 +398,8 @@ export function parseAsciiTab(text: string, options: TabParseOptions): TabParseR
       midi,
       x: xOfCol(cell.col),
       width: noteWidth,
-      hand: options.handMode === 'auto' ? handForMidi(midi) : options.handMode,
+      // Auto is decided below, once every x is final.
+      hand: options.handMode === 'auto' ? 'RH' : options.handMode,
       accidental: options.accidental,
       stringNumber: cell.stringNumber,
       fret: cell.fret,
@@ -462,7 +427,11 @@ export function parseAsciiTab(text: string, options: TabParseOptions): TabParseR
   }
 
   notes.sort((a, b) => a.x - b.x || a.midi - b.midi);
-  if (options.handMode === 'auto') assignAutoHands(notes);
+  if (options.handMode === 'auto') {
+    assignHands(notes).forEach((hand, i) => {
+      notes[i].hand = hand;
+    });
+  }
 
   const chords: TabChord[] = [];
   for (const [col, group] of byColumn) {

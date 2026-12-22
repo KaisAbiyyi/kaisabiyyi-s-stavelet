@@ -2,9 +2,9 @@
 // Mutates the live SheetLine supplied by the host, redraws through renderer.ts, and reports
 // each edit so the host can persist it and group it into one undo step.
 
+import { tick } from 'svelte';
 import { playNote, resumeAudio } from '../audio';
 import {
-  CANVAS_HEIGHT,
   CONTENT_X,
   GUTTER_W,
   HEADER_BAND_H,
@@ -20,31 +20,35 @@ import {
   setGap,
   type LyricDragStart,
   type LyricSegment,
+  computePitchRanges,
   computeVerticalLayout,
   createLyricMeasurer,
+  dragSemitones,
   isOnResizeHandle,
   normalResizeWidth,
   removeNoteWithStretchCleanup,
   resolveStretchAnchor,
+  rowTopY,
   snapshotDownstream,
   wordEndAnchor,
   type StretchResizeStart,
   type TextMeasurer,
-  yToPitchSlotInLayout,
+  yToCell,
 } from '../layout';
 import { analyzeLinePlayability } from '../ergonomics';
 import {
+  clamp,
+  clampMidi,
   isBlackKey,
-  midiForSlot,
   midiLabel,
   shiftOctave,
   snapStepPx,
   snapWidth,
   snapX,
-  withPitchClass,
 } from '../music';
 import type {
   AccidentalPref,
+  BandRanges,
   CharLayout,
   Hand,
   NoteSpan,
@@ -78,9 +82,10 @@ export interface LaneHost {
   getLine(): SheetLine;
   /** Width of the scroll container in CSS px; the canvas grows past it when needed. */
   getContainerWidth(): number;
+  /** The toolbar octave, whose rows every line shows. */
   getActiveOctave(): number;
-  /** Hand for a new note at this pitch: the Auto rule for `midi`, or the fixed RH/LH choice (SPEC-v3 §6.2). */
-  getActiveHand(midi: number): Hand;
+  /** The fixed RH/LH toolbar choice, or null when a new note takes the hand of the clicked band. */
+  getForcedHand(): Hand | null;
   /** Ids of the selected notes on this line; empty when nothing on this line is selected. */
   getSelectedIds(): readonly string[];
   /** Replaces the selection on this line. An empty list clears it. */
@@ -112,12 +117,18 @@ interface MoveGesture {
   noteId: string;
   grabOffsetX: number;
   /**
-   * Notes that move together. When the grab is on a note of a multi-selection this is the whole
-   * selection, and they move in time only; otherwise it is the grabbed note alone, which also moves in pitch.
+   * Notes that move together, in time and pitch: the whole selection when the grabbed note is part of
+   * a multi-selection, otherwise the grabbed note alone.
    */
-  group: Array<{ id: string; startX: number }>;
+  group: Array<{ id: string; startX: number; startMidi: number }>;
   /** x of the grabbed note when the drag started. */
   primaryStartX: number;
+  /** Pointer distance below the top of the grabbed note's row, and pointer page Y, at drag start. */
+  grabY: number;
+  startPageY: number;
+  /** Pointer x at drag start, and whether it has since travelled far enough to change time. */
+  startPointerX: number;
+  movesTime: boolean;
   changed: boolean;
 }
 
@@ -165,7 +176,16 @@ interface WheelSession {
   noteId: string;
   changed: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Pointer position of the last tick: the note changes rows, so a still pointer keeps its target. */
+  clientX: number;
+  clientY: number;
 }
+
+/** Pointer travel in px that ends a wheel session's hold on its note. */
+const WHEEL_SLOP_PX = 4;
+
+/** Horizontal pointer travel in px before a move drag changes time (SPEC-v4 §1.3). */
+const TIME_DRAG_SLOP_PX = 4;
 
 function makeNoteId(): string {
   const c = globalThis.crypto;
@@ -179,10 +199,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT';
 }
 
-function cursorFor(hit: Hit, p: Point, gridHeight: number): string {
+function cursorFor(hit: Hit, p: Point, vLayout: VerticalLayout): string {
   if (hit.kind === 'edge') return 'ew-resize';
   if (hit.kind === 'body') return 'grab';
-  if (p.y >= HEADER_BAND_H && p.y < gridHeight && p.x >= GUTTER_W) return 'crosshair';
+  if (p.x >= GUTTER_W && yToCell(p.y, vLayout) !== null) return 'crosshair';
   return 'default';
 }
 
@@ -197,14 +217,18 @@ function rectBetween(a: Point, b: Point): MarqueeRect {
 }
 
 export class SheetController {
+  /** Attached lanes, and whether any of them has a pointer drag in progress. */
+  private static readonly lanes = new Set<SheetController>();
+  private static dragging = false;
+
   private readonly canvas: HTMLCanvasElement;
   private readonly host: LaneHost;
   private readonly measure: TextMeasurer;
   private palette: Palette;
   private cssWidth = 0;
-  private cssHeight = CANVAS_HEIGHT;
-  /** Row bands held still while a move gesture runs, so rows never jitter mid-drag (SPEC-v2 A.7). */
-  private frozenVLayout: VerticalLayout | null = null;
+  private cssHeight = 0;
+  /** Pitch ranges last painted. Every lane keeps them while a drag runs, so no grid moves (SPEC-v4 §1.2). */
+  private ranges: BandRanges | null = null;
   private gesture: Gesture | null = null;
   /** Rectangle of the marquee in progress, drawn over the notes. */
   private marquee: MarqueeRect | null = null;
@@ -243,6 +267,7 @@ export class SheetController {
   attach(): void {
     if (this.attached) return;
     this.attached = true;
+    SheetController.lanes.add(this);
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
@@ -259,6 +284,7 @@ export class SheetController {
   destroy(): void {
     if (!this.attached) return;
     this.attached = false;
+    SheetController.lanes.delete(this);
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
@@ -315,6 +341,8 @@ export class SheetController {
   handleKeyDown(e: KeyboardEvent): boolean {
     if (isEditableTarget(e.target)) return false;
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
+    // Pitch and hand keys wait for a drag to end: the painted rows are fixed while it runs.
+    if (this.gesture !== null && ['ArrowUp', 'ArrowDown', 'h', 'H'].includes(e.key)) return true;
 
     switch (e.key) {
       case 'Delete':
@@ -337,14 +365,17 @@ export class SheetController {
 
   // ---- Layout and rendering -----------------------------------------------
 
-  /** Row bands come from the frozen layout during a move gesture, otherwise from the live sub-lanes. */
+  /** Pitch ranges follow the notes, except during a drag, when the painted ones are kept. */
   private computeLayout(line: SheetLine): LaneLayout {
     const charLayout = buildCharLayout(line, this.measure);
     const subLanes = assignSubLanes(line.notes);
+    if (!SheetController.dragging || this.ranges === null) {
+      this.ranges = computePitchRanges(line.notes, this.host.getActiveOctave());
+    }
     return {
       charLayout,
       subLanes,
-      vLayout: this.frozenVLayout ?? computeVerticalLayout(subLanes),
+      vLayout: computeVerticalLayout(this.ranges),
       canvasWidth: computeCanvasWidth(this.host.getContainerWidth(), line.notes, charLayout),
     };
   }
@@ -380,20 +411,17 @@ export class SheetController {
 
   private ghostFor(line: SheetLine, layout: LaneLayout): GhostPreview | null {
     const p = this.pointer;
-    if (!p || this.gesture !== null || p.y < HEADER_BAND_H || p.y >= layout.vLayout.gridHeight || p.x < GUTTER_W) {
-      return null;
-    }
-    if (this.hitTest(p, line, layout).kind !== 'empty') return null;
+    if (!p || this.gesture !== null || p.x < GUTTER_W) return null;
+    const cell = yToCell(p.y, layout.vLayout);
+    if (cell === null || this.hitTest(p, line, layout).kind !== 'empty') return null;
 
-    const slot = yToPitchSlotInLayout(p.y, layout.vLayout);
-    const midi = midiForSlot(slot, this.host.getActiveOctave());
     return {
       x: snapX(p.x, this.host.getSnapDivision(), this.altHeld),
       width: this.creationWidth(),
-      slotKey: slot.slotKey,
-      isBlack: slot.isBlack,
-      hand: this.host.getActiveHand(midi),
-      label: midiLabel(midi, this.host.getActiveAccidental()),
+      midi: cell.midi,
+      bandHand: cell.hand,
+      hand: this.host.getForcedHand() ?? cell.hand,
+      label: midiLabel(cell.midi, this.host.getActiveAccidental()),
     };
   }
 
@@ -439,7 +467,7 @@ export class SheetController {
     for (let i = line.notes.length - 1; i >= 0; i--) {
       const note = line.notes[i];
       const rect = noteBlockRect(note, layout.subLanes.get(note.id), layout.vLayout);
-      if (isOnResizeHandle(note, p.x) && p.y >= rect.y && p.y <= rect.y + rect.h) {
+      if (isOnResizeHandle(note, p.x) && p.y >= rect.y - 1 && p.y < rect.y + rect.h + 1) {
         return { kind: 'edge', noteId: note.id };
       }
     }
@@ -447,7 +475,7 @@ export class SheetController {
     for (let i = line.notes.length - 1; i >= 0; i--) {
       const note = line.notes[i];
       const rect = noteBlockRect(note, layout.subLanes.get(note.id), layout.vLayout);
-      if (p.x >= note.x && p.x <= note.x + note.width && p.y >= rect.y && p.y <= rect.y + rect.h) {
+      if (p.x >= note.x && p.x <= note.x + note.width && p.y >= rect.y - 1 && p.y < rect.y + rect.h + 1) {
         return { kind: 'body', noteId: note.id };
       }
     }
@@ -494,15 +522,22 @@ export class SheetController {
     const g = this.gesture;
     if (!g) return;
     this.gesture = null;
-    this.frozenVLayout = null;
+    SheetController.dragging = false;
     this.marquee = null;
     // A marquee opened no undo step, because it changes only the selection.
     if (g.kind !== 'marquee') this.host.endEdit(g.changed);
+    // Ranges were held during the drag: every lane now fits its notes again.
+    for (const lane of SheetController.lanes) lane.draw();
   }
 
-  private startWheel(noteId: string): WheelSession {
+  private startGesture(gesture: Gesture): void {
+    this.gesture = gesture;
+    SheetController.dragging = true;
+  }
+
+  private startWheel(noteId: string, e: WheelEvent): WheelSession {
     this.host.beginEdit();
-    const session: WheelSession = { noteId, changed: false, timer: undefined };
+    const session: WheelSession = { noteId, changed: false, timer: undefined, clientX: e.clientX, clientY: e.clientY };
     this.wheel = session;
     return session;
   }
@@ -573,7 +608,7 @@ export class SheetController {
 
     this.host.beginEdit();
     this.canvas.setPointerCapture(pointerId);
-    this.gesture = {
+    this.startGesture({
       kind: 'lyric',
       segment,
       drag: {
@@ -586,7 +621,7 @@ export class SheetController {
       pointerStartX: p.x,
       snappedTo: null,
       changed: false,
-    };
+    });
     this.canvas.style.cursor = 'grabbing';
     this.draw();
   }
@@ -631,6 +666,33 @@ export class SheetController {
     this.commit();
   }
 
+  /**
+   * Runs a press or release and then scrolls the page so the row at `localY` stays where it was on
+   * screen, whether rows were added or removed above it or content above the canvas changed height.
+   */
+  private holdRow(localY: number, change: () => void): void {
+    const cell = this.ranges ? yToCell(localY, computeVerticalLayout(this.ranges)) : null;
+    // Top of that row inside the canvas; the lyric strip when the pointer is over it.
+    const offset = (): number => {
+      if (!this.ranges) return 0;
+      const vLayout = computeVerticalLayout(this.ranges);
+      if (cell) return rowTopY(vLayout.bands[cell.hand], cell.midi);
+      return localY >= HEADER_BAND_H ? vLayout.lyricStripY : 0;
+    };
+    const before = this.canvas.getBoundingClientRect().top + offset();
+    change();
+    // After Svelte has applied the change and before the next paint.
+    void tick().then(() => {
+      if (!this.attached) return;
+      const delta = this.canvas.getBoundingClientRect().top + offset() - before;
+      if (Math.abs(delta) < 1) return;
+      const scrolled = window.scrollY;
+      window.scrollBy(0, delta);
+      // A drag measures pitch from page Y, so that scroll is not a pointer movement.
+      if (this.gesture?.kind === 'move') this.gesture.startPageY += window.scrollY - scrolled;
+    });
+  }
+
   private readonly handlePointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return;
     this.ctrlHeld = e.ctrlKey || e.metaKey;
@@ -640,7 +702,10 @@ export class SheetController {
 
     const p = this.localPoint(e);
     this.pointer = p;
+    this.holdRow(p.y, () => this.press(e, p));
+  };
 
+  private press(e: PointerEvent, p: Point): void {
     const line = this.host.getLine();
     const layout = this.computeLayout(line);
     this.shiftHeld = e.shiftKey;
@@ -688,7 +753,7 @@ export class SheetController {
         const group = selected.length > 1 && selected.some((n) => n.id === note.id)
           ? selected.map((n) => ({ id: n.id, startWidth: n.width }))
           : [{ id: note.id, startWidth: note.width }];
-        this.gesture = {
+        this.startGesture({
           kind: 'resize',
           noteId: note.id,
           startX: p.x,
@@ -696,23 +761,24 @@ export class SheetController {
           group,
           stretch,
           changed: false,
-        };
+        });
         this.canvas.style.cursor = 'ew-resize';
       } else {
         playNote(note.midi);
-        this.frozenVLayout = layout.vLayout;
         const selected = this.selectedNotes();
-        const group = selected.length > 1 && selected.some((n) => n.id === note.id)
-          ? selected.map((n) => ({ id: n.id, startX: n.x }))
-          : [{ id: note.id, startX: note.x }];
-        this.gesture = {
+        const members = selected.length > 1 && selected.some((n) => n.id === note.id) ? selected : [note];
+        this.startGesture({
           kind: 'move',
           noteId: note.id,
           grabOffsetX: p.x - note.x,
-          group,
+          group: members.map((n) => ({ id: n.id, startX: n.x, startMidi: n.midi })),
           primaryStartX: note.x,
+          grabY: p.y - rowTopY(layout.vLayout.bands[note.hand], note.midi),
+          startPageY: e.pageY,
+          startPointerX: p.x,
+          movesTime: false,
           changed: false,
-        };
+        });
         this.canvas.style.cursor = 'grabbing';
       }
       this.draw();
@@ -721,41 +787,59 @@ export class SheetController {
 
     // Shift-drag on empty grid: a marquee that adds the notes it touches to the selection.
     if (e.shiftKey) {
-      this.gesture = { kind: 'marquee', origin: p, current: p, base: [...this.host.getSelectedIds()] };
+      this.startGesture({ kind: 'marquee', origin: p, current: p, base: [...this.host.getSelectedIds()] });
       this.canvas.setPointerCapture(e.pointerId);
       this.draw();
       return;
     }
 
-    // Empty grid: create a note at the active octave and let the pointer drag it.
-    const slot = yToPitchSlotInLayout(p.y, layout.vLayout);
-    const midi = midiForSlot(slot, this.host.getActiveOctave());
+    // The divider between the bands holds no pitch.
+    const cell = yToCell(p.y, layout.vLayout);
+    if (cell === null) {
+      this.setSelection([]);
+      this.draw();
+      return;
+    }
+
+    // Empty cell: create a note of that row's pitch, in the clicked band unless a hand is forced.
     const note: NoteSpan = {
       id: makeNoteId(),
-      midi,
+      midi: cell.midi,
       x: snapX(p.x, this.host.getSnapDivision(), e.altKey),
       width: this.creationWidth(),
       accidental: this.host.getActiveAccidental(),
-      hand: this.host.getActiveHand(midi),
+      hand: this.host.getForcedHand() ?? cell.hand,
     };
 
     this.host.beginEdit();
-    this.frozenVLayout = layout.vLayout;
     line.notes.push(note);
     this.setSelection([note.id]);
+    playNote(cell.midi);
+
+    // A forced hand can put the note in the other band, outside its painted range: no drag then, so
+    // the grid can grow to show it.
+    if (note.hand !== cell.hand) {
+      this.host.endEdit(true);
+      this.commit();
+      return;
+    }
+
     this.canvas.setPointerCapture(e.pointerId);
-    playNote(midi);
-    this.gesture = {
+    this.startGesture({
       kind: 'move',
       noteId: note.id,
       grabOffsetX: 0,
-      group: [{ id: note.id, startX: note.x }],
+      group: [{ id: note.id, startX: note.x, startMidi: note.midi }],
       primaryStartX: note.x,
+      grabY: p.y - rowTopY(layout.vLayout.bands[note.hand], note.midi),
+      startPageY: e.pageY,
+      startPointerX: p.x,
+      movesTime: false,
       changed: true,
-    };
+    });
     this.canvas.style.cursor = 'grabbing';
     this.commit();
-  };
+  }
 
   private readonly handlePointerMove = (e: PointerEvent): void => {
     this.ctrlHeld = e.ctrlKey || e.metaKey;
@@ -765,7 +849,7 @@ export class SheetController {
     this.pointer = p;
 
     if (this.gesture) {
-      this.applyGesture(p);
+      this.applyGesture(p, e.pageY);
       return;
     }
 
@@ -773,17 +857,22 @@ export class SheetController {
     const layout = this.computeLayout(line);
     const onLyric = this.segmentAt(p, line, layout) !== null;
     const hit = this.hitTest(p, line, layout);
-    this.canvas.style.cursor = onLyric ? 'grab' : cursorFor(hit, p, layout.vLayout.gridHeight);
+    this.canvas.style.cursor = onLyric ? 'grab' : cursorFor(hit, p, layout.vLayout);
     const tooltip = onLyric ? LYRIC_TOOLTIP : this.reasonAt(p, line);
     if (this.canvas.title !== tooltip) this.canvas.title = tooltip;
     this.draw();
   };
 
-  /** Tooltip for the status band: the playability reason of the cluster under the pointer (SPEC-v3 §6.4). */
+  /**
+   * Tooltip for the status band: the playability reason of the chord that starts at the pointer or
+   * last before it (SPEC-v4 §5.3).
+   */
   private reasonAt(p: Point, line: SheetLine): string {
     if (p.y >= HEADER_BAND_H) return '';
-    for (const a of analyzeLinePlayability(line.notes)) {
-      if (p.x >= a.x && p.x <= a.rightX) return `${a.badge}: ${a.reason}`;
+    const assessments = analyzeLinePlayability(line.notes);
+    for (let i = assessments.length - 1; i >= 0; i--) {
+      const a = assessments[i];
+      if (a.x <= p.x) return `${a.badge}: ${a.reason}`;
     }
     return '';
   }
@@ -793,9 +882,11 @@ export class SheetController {
       this.canvas.releasePointerCapture(e.pointerId);
     }
     if (!this.gesture) return;
-    this.endGesture();
-    this.canvas.style.cursor = '';
-    this.draw();
+    this.holdRow(this.localPoint(e).y, () => {
+      this.endGesture();
+      this.canvas.style.cursor = '';
+      this.draw();
+    });
   };
 
   private readonly handlePointerLeave = (): void => {
@@ -807,7 +898,7 @@ export class SheetController {
   };
 
   /** Applies the drag offset of the active gesture to the live line. */
-  private applyGesture(p: Point): void {
+  private applyGesture(p: Point, pageY: number): void {
     const g = this.gesture;
     if (!g) return;
     if (g.kind === 'marquee') {
@@ -828,27 +919,36 @@ export class SheetController {
     }
 
     if (g.kind === 'move') {
-      // §7 + SPEC-v3 §5.1: move in X on the rhythmic grid (Alt bypasses); snap in Y, keeping the octave.
-      // The frozen layout is used here, so the pitch under the pointer does not shift while dragging.
-      const layout = this.computeLayout(line);
-      const nextX = snapX(p.x - g.grabOffsetX, this.host.getSnapDivision(), this.altHeld);
-      if (g.group.length > 1) {
-        // A multi-selection moves in time only, keeping its spacing and pitches.
-        const delta = nextX - g.primaryStartX;
-        for (const entry of g.group) {
-          const member = line.notes.find((n) => n.id === entry.id);
-          if (!member) continue;
-          const x = Math.max(CONTENT_X, entry.startX + delta);
-          if (x !== member.x) g.changed = true;
-          member.x = x;
-        }
-      } else {
-        const nextMidi = withPitchClass(note.midi, yToPitchSlotInLayout(p.y, layout.vLayout).pitchClass);
-        if (nextX !== note.x || nextMidi !== note.midi) g.changed = true;
-        note.x = nextX;
-        if (nextMidi !== note.midi) {
-          note.midi = nextMidi;
-          playNote(nextMidi);
+      // §7 + SPEC-v3 §5.1: move in X on the rhythmic grid (Alt bypasses); in Y by whole rows (SPEC-v4 §1.3).
+      // Until then an off-grid note stays at its x during a vertical drag.
+      g.movesTime ||= Math.abs(p.x - g.startPointerX) >= TIME_DRAG_SLOP_PX;
+      const delta = g.movesTime
+        ? snapX(p.x - g.grabOffsetX, this.host.getSnapDivision(), this.altHeld) - g.primaryStartX
+        : 0;
+      const members = g.group.flatMap((start) => {
+        const member = line.notes.find((n) => n.id === start.id);
+        return member ? [{ member, start }] : [];
+      });
+
+      // One semitone delta for the whole group, limited to the painted rows (all inside 21..108).
+      // Page Y, so content that shifts the canvas during the drag does not change the pitch.
+      const vLayout = this.computeLayout(line).vLayout;
+      let low = Number.NEGATIVE_INFINITY;
+      let high = Number.POSITIVE_INFINITY;
+      for (const { member, start } of members) {
+        low = Math.max(low, vLayout.bands[member.hand].low - start.startMidi);
+        high = Math.min(high, vLayout.bands[member.hand].high - start.startMidi);
+      }
+      const semitones = clamp(dragSemitones(g.grabY, pageY - g.startPageY), Math.min(0, low), Math.max(0, high));
+
+      for (const { member, start } of members) {
+        const x = Math.max(CONTENT_X, start.startX + delta);
+        const midi = clampMidi(start.startMidi + semitones);
+        if (x !== member.x || midi !== member.midi) g.changed = true;
+        member.x = x;
+        if (midi !== member.midi) {
+          member.midi = midi;
+          if (member === note) playNote(midi);
         }
       }
     } else {
@@ -916,16 +1016,25 @@ export class SheetController {
     if (this.gesture !== null) return;
     const p = this.localPoint(e);
     const line = this.host.getLine();
-    const hit = this.hitTest(p, line, this.computeLayout(line));
-    if (hit.kind === 'empty') return;
+    const held = this.wheel;
+    let noteId: string;
+    if (held && Math.hypot(e.clientX - held.clientX, e.clientY - held.clientY) <= WHEEL_SLOP_PX) {
+      noteId = held.noteId;
+    } else {
+      const hit = this.hitTest(p, line, this.computeLayout(line));
+      if (hit.kind === 'empty') return;
+      noteId = hit.noteId;
+    }
 
-    const note = line.notes.find((n) => n.id === hit.noteId);
+    const note = line.notes.find((n) => n.id === noteId);
     if (!note) return;
     e.preventDefault();
     if (e.deltaY === 0) return;
 
     if (this.wheel && this.wheel.noteId !== note.id) this.finishWheel();
-    const session = this.wheel ?? this.startWheel(note.id);
+    const session = this.wheel ?? this.startWheel(note.id, e);
+    session.clientX = e.clientX;
+    session.clientY = e.clientY;
 
     const next = shiftOctave(note.midi, e.deltaY < 0 ? 1 : -1);
     if (next !== note.midi) {
